@@ -66,7 +66,9 @@ module ibus_arb (
     output  wire            o_MON_CGEN,     //package: generic/ordinary unit class
     output  wire            o_MON_CSDR,     //package: SDRAM unit class
     output  wire            o_MON_WRC,      //package: head direction
-    output  wire            o_MON_BSTC      //package: head is a line burst
+    output  wire            o_MON_BSTC,     //package: head is a line burst
+
+    output  wire            o_OWN_DMA       //the DMAC has the bus
 );
 
 ///////////////////////////////////////////////////////////
@@ -74,6 +76,7 @@ module ibus_arb (
 ////
 
 logic           own_dma;            //registered owner: 0 = CPU (park), 1 = DMAC
+assign          o_OWN_DMA = own_dma;
 logic           rsp_dma;            //owner of the outstanding response
 logic           busy;               //transaction outstanding (accept -> response accept)
 logic           cpu_lock_hold;      //CPU locked pair open (read accepted, write pending)

@@ -597,6 +597,7 @@ module blit_draw (
     reg signed [17:0] p3_fxlo, p3_fxhi;
     reg signed [17:0] p3_dylo, p3_dyhi;
     reg               p3_xs_sm;
+    reg               p3_same;  // source and destination are the same pixels, not mirrored
     reg               p3_rej;   // (starty >= dimy_e) || (startx >= dimx_e)
     reg [2:0] bst;
     assign back_idle = (bst == B_IDLE);
@@ -709,7 +710,7 @@ module blit_draw (
             p3_rows <= '0; p3_sxlo <= '0; p3_sxhi <= '0;
             p3_sylo <= '0; p3_syhi <= '0; p3_syfull <= 1'b0;
             p3_fxlo <= '0; p3_fxhi <= '0; p3_dylo <= '0; p3_dyhi <= '0;
-            p3_xs_sm <= 1'b0; p3_rej <= 1'b0;
+            p3_xs_sm <= 1'b0; p3_rej <= 1'b0; p3_same <= 1'b0;
             sx_base <= '0; ysrc0 <= '0; didx_row0 <= '0; rows <= '0;
             src_cur <= '0; didx_beat <= '0; px_left <= '0;
             srow_sh <= '0; didx_row_sh <= '0; y_left <= '0;
@@ -819,6 +820,10 @@ module blit_draw (
                 p3_dylo  <= (q_dst_y + starty) - (dspill ? 18'sd1 : 18'sd0);
                 p3_dyhi  <= (q_dst_y + dimy_e - 18'sd1) + (dspill ? 18'sd1 : 18'sd0);
                 p3_xs_sm <= (xshift > -18'sd4) && (xshift < 18'sd4);
+                // Clipping moves both rects alike, so the origins decide.
+                p3_same  <= !q_flipx && !q_flipy &&
+                            (q_dst_x == $signed({5'b0, q_src_x})) &&
+                            (q_dst_y == $signed({6'b0, q_src_y}));
                 p3_rej   <= (starty >= dimy_e) || (startx >= dimx_e);
                 bst      <= B_S3;
             end
@@ -836,7 +841,11 @@ module blit_draw (
                         p3_syfull ? 18'sd0    : p3_sylo;
                     automatic logic signed [17:0] syhi_m =
                         p3_syfull ? 18'sd4095 : p3_syhi;
-                    automatic logic ovl_self =
+                    // An op on its own source, pixel for pixel (Pink Sweets
+                    // brightens pictures that way), has no smear to preserve:
+                    // each pixel depends only on itself.  It takes the normal
+                    // path; one beat at a time it was 20 times too slow.
+                    automatic logic ovl_self = !p3_same &&
                         f_ovl(p3_sxlo, p3_sxhi, p3_fxlo, p3_fxhi) &&
                         f_ovl(sylo_m, syhi_m, p3_dylo, p3_dyhi);
 

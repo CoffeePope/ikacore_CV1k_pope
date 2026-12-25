@@ -68,7 +68,23 @@
 import cache_pkg::*;
 
 module cache #(
-    parameter        BIG_ENDIAN = 1'b1
+    parameter        BIG_ENDIAN = 1'b1,
+    //Accesses past the cache as on a CV1000 board (0/0/0 = the plain core). NC_LAT: clocks a non-cacheable
+    //SDRAM read spends inside the chip before its bus request; with NC_LAT_ALL, an access to any other
+    //external area too. NC_LAT_I: the same for a non-cacheable fetch; one that had to let a write to the
+    //address array go first has spent a clock of it by then.
+    parameter [3:0]  NC_LAT     = 4'd0,
+    parameter        NC_LAT_ALL = 1'b0,
+    parameter [3:0]  NC_LAT_I   = NC_LAT,
+    //FETCH_HIT: instruction fetches may hit while a data line is loading or an access past the cache is
+    //under way. Data accesses still wait for that. A fetch that misses is looked up again afterwards.
+    parameter        FETCH_HIT  = 1'b0,
+    //DATA_HIT (needs FETCH_HIT and ST_ACK): a load or store that hits goes on while another data line is loading.
+    //Only a miss, or an access past the cache, waits for the line.
+    parameter        DATA_HIT      = 1'b0,
+    //ST_ACK: every store is answered - a hit at once, a miss a clock after its first word arrived, a write
+    //past the cache when it is done (int_pipe.sv, which has the same option, waits for it in MA).
+    parameter        ST_ACK     = 1'b0
 ) (
     /* CLOCK AND RESET */
     input   wire            i_RST_n,
@@ -81,6 +97,7 @@ module cache #(
     LBus.slave              PIPE_L_BUS,
     input   wire            i_I_SQUASH,     //sideband: outstanding fetch is wrong-path; abort its fill
     input   wire            i_PIPE_D_PREF,  //sideband: the data request is a PREF line allocate
+    input   wire            i_D_SAME,       //the data request had its address on the L bus a clock ago (FETCH_HIT)
 
     /* UNIFIED EXTERNAL MEMORY BUS - one master. The single-state FSM serialises
        every external transaction (I-fill, D-fill, store, write-back drain, and
@@ -118,7 +135,12 @@ module cache #(
     input   wire    [31:0]  i_LMMIO_EXC_RDATA,  //that register's read value (stable for the resolve cycle)
     //Fire-and-forget exc-register WRITE forward: the cache accepts the access (local-register
     //class) and pulses this; exc_handler keys its commit on the live L-bus addr/wdata it snoops.
-    output  wire            o_LMMIO_EXC_WE
+    output  wire            o_LMMIO_EXC_WE,
+
+    /* TIMING TWIN (cpu_gov.sv): a clock after a miss was seen */
+    output  logic           o_MISS_VLD,
+    output  logic           o_MISS_DATA,        //1: a data access, 0: a fetch
+    output  logic           o_MISS_WB           //a modified line has to leave
 );
 
 ///////////////////////////////////////////////////////////
@@ -176,7 +198,8 @@ typedef enum logic [4:0] {
     S_MMDATA,       //memory-mapped data array: read / write
     S_INV_RD,       //external invalidate: dead cycle so the RAMs capture cur_addr's set
     S_INV,          //external invalidate: decide off the associative compare
-    S_CPY_FIN       //fill faulted mid victim copy: finish the copy, then idle
+    S_CPY_FIN,      //fill faulted mid victim copy: finish the copy, then idle
+    S_IRETRY        //FETCH_HIT: look a fetch up again that missed during data work
 } state_t;
 
 state_t         state;
@@ -282,6 +305,49 @@ logic           resq_q;
 //at the coming edge, off this cycle's resolve). At most one is set.
 logic           acc_d_q;
 logic           acc_i_q;
+
+//FETCH_HIT. All flops, 0 without the option.
+logic           ifree;          //the FSM does data work that leaves the lookup ports free: fetches are accepted
+logic           acc_if_q;       //acc_i_q was accepted that way (cur_* does not hold it)
+logic           i_miss_wait;    //it missed: bram_* keeps it until the FSM is idle
+logic           if_cached;      //the last fetch was a cacheable one
+logic           fill_new;       //first clock of a data fill: the victim way is invalidated, its LRU word updated
+logic   [5:0]   fill_lru;       //LRU word of the fill's set, from the dispatch
+logic           st_ack_q;       //ST_ACK: the first word of a store's line has arrived
+//The line that is loading: an access that has been waiting in EX uses its word as soon as it has arrived.
+//Not the word a store missed on, which gets the store's bytes at the end. A store needs the data RAM's
+//write port between two arriving words (st_fill_q), and its word is no longer read from lbuf.
+logic   [31:0]  lbuf [0:3];
+logic   [3:0]   lbuf_got;
+logic           st_fill_q;      //a store into this line is written now
+logic           fill_dirty;     //... was written before the line was complete
+logic   [31:4]  lbuf_line;
+//The board starts the next data access (or its miss) a little after the line. One that is known to use the
+//same line needs no wait, and the clock before the end lets one through whose line is not known yet.
+logic   [1:0]   d_hold;
+wire            line_known = i_D_SAME && bram_is_data;
+wire            line_same = line_known && bram_addr[31:4] == lbuf_line;
+wire            lbuf_same = line_same && !bram_pref && !bram_lock;
+//DATA_HIT: the access waiting in EX was looked up in the clock before, and it hits
+wire            dm_hit = DATA_HIT && resq_q && line_known && bram_cacheable_d && !bram_pref && hit;
+wire            d_hold_ok = (d_hold == 2'd0) || line_same || (d_hold == 2'd1 && !line_known) || dm_hit;
+wire            lbuf_ld = lbuf_same && !bram_write && lbuf_got[bram_addr[3:2]];
+wire            lbuf_st = ST_ACK && lbuf_same && bram_write && bram_wb_mode &&
+                          lbuf_got[bram_addr[3:2]] &&
+                          ((state == S_ALLOC_WR) ||
+                           (state == S_DFILL_WAIT && I_BUS.rsp_valid && !(fill_last && cur_write)));
+//DATA_HIT: such an access while the line is loading. The pipe asks for it only when it has the answer to the one before.
+//A store waits for a clock whose next one leaves the write ports free, as in lbuf_st.
+logic           dfree;          //a data line is loading, and the lookup ports are free
+logic           st_dm_q;        //st_fill_q writes to another line than the one that is loading
+logic   [3:0]   st_way_q;       //that line's way
+wire            dm_ld = dfree && !fill_new && dm_hit && !bram_write;
+wire            dm_st = dfree && !fill_new && dm_hit && bram_write && bram_wb_mode &&
+                        ((state == S_ALLOC_WR) ||
+                         (state == S_DFILL_WAIT && I_BUS.rsp_valid && !(fill_last && cur_write)));
+wire            lbuf_hit = lbuf_ld || lbuf_st || dm_ld || dm_st;
+wire            rd_live   = (state == S_IDLE) || ifree || dfree;    //the lookup ports follow the live request
+wire    [7:0]   busy_idx  = (state == S_IRETRY) ? bram_addr[11:4] : cur_addr[11:4];
 
 //Store byte-strobe DERIVED from the latched size + address low bits (no wstrb
 //latch needed). Size encoding matches int_pipe mem_size_t (0=byte, 1=word, else long).
@@ -487,7 +553,9 @@ wire    lru_mru_qual =
 //(ma_cpl_now). Local L-bus MMIO (CCR/CCR2/exc) READ resolves like a hit: lmmio_rdata
 //is an added input to the res_d_rdata mux, selected off the latched classify. No RAM hit needed.
 wire            run_d_lmmio_read = bram_is_data && !bram_write && bram_is_lmmio;
-wire            res_d_valid = run_d_hit_load || run_d_hit_pref || run_d_lmmio_read;
+wire            run_d_hit_store = ST_ACK && bram_is_data && bram_write && !bram_pref &&
+                                  bram_cacheable_d && bram_wb_mode && hit;
+wire            res_d_valid = run_d_hit_load || run_d_hit_pref || run_d_lmmio_read || run_d_hit_store;
 wire    [31:0]  res_d_rdata = run_d_lmmio_read ? lmmio_rdata :
                               run_d_hit_load   ? hit_word    : 32'd0;   //pref returns no data
 wire            res_i_valid = run_i_hit;
@@ -540,7 +608,7 @@ wire    flush_swap = (state == S_IDLE) && flush_req && scrub_done;
 //and !flush_req), fill-WAIT response beats (any beat blocks - conservative),
 //and S_MMTAG_WR. Everything else is a free write slot for the scrub.
 wire    scrub_busy = ((state == S_IDLE) && resq_q && !flush_req) ||
-                     (state == S_MMTAG_WR) ||
+                     (state == S_MMTAG_WR) || acc_if_q || fill_new || st_fill_q || dfree || (FETCH_HIT && state == S_ALLOC_WR) ||
                      (((state == S_IFILL_WAIT) || (state == S_DFILL_WAIT)) &&
                       I_BUS.rsp_valid && I_BUS.rsp_ready);
 wire    scrub_fire = !scrub_done && !scrub_busy;    //write one shadow set this edge
@@ -606,7 +674,7 @@ always_comb begin
     //Read port: live grant while RUNNING (mm dispatch redirects to the serviced
     //index); the serviced index in miss states. Write port: cur index (all
     //remaining tag writes are FSM-owned).
-    tag_raddr = (state == S_IDLE) ? grant_idx : cur_addr[11:4];
+    tag_raddr = rd_live ? grant_idx : busy_idx;
     tag_waddr = cur_addr[11:4];
     //Fill tag update: completion validates the line (fault handling is VU-only).
     if((state == S_IFILL_WAIT || state == S_DFILL_WAIT) &&
@@ -633,6 +701,13 @@ always_comb begin
         vu_wdata = 2'b00;
         vu_we    = 4'b1111;
     end
+    else if(st_fill_q && st_dm_q) begin
+        vu_waddr = {vu_bank, bram_addr[11:4]};      //DATA_HIT: a store that hit beside the loading line
+        vu_we    = st_way_q;
+    end
+    else if(st_fill_q && state != S_DFILL_REQ && state != S_DFILL_WAIT) begin
+        vu_we[cur_way]  = 1'b1;                     //FETCH_HIT: a store into the line just loaded
+    end
     else if(state == S_IDLE) begin
         //1-cycle write-back store hit: set the dirty bit on the hit way, but only
         //when it is not already dirty - so a run of stores to a now-dirty line
@@ -641,6 +716,14 @@ always_comb begin
         vu_we[1] = store_wb_qual && hit_w[1] && !vu_rdata[1][0];
         vu_we[2] = store_wb_qual && hit_w[2] && !vu_rdata[2][0];
         vu_we[3] = store_wb_qual && hit_w[3] && !vu_rdata[3][0];
+    end
+    else if(fill_new) begin
+        //FETCH_HIT: a fetch must not hit in the way that is about to be overwritten
+        vu_wdata        = 2'b00;
+        vu_we[cur_way]  = 1'b1;
+    end
+    else if(FETCH_HIT && state == S_ALLOC_WR) begin
+        vu_we[cur_way]  = 1'b1;                     //write-allocate: valid once the store is merged
     end
     else if(state == S_IFILL_WAIT && I_BUS.rsp_valid && I_BUS.rsp_ready) begin
         //A mid-line FAULT INVALIDATES the victim way: earlier beats already
@@ -660,8 +743,8 @@ always_comb begin
             vu_wdata        = 2'b00;
             vu_we[cur_way]  = 1'b1;
         end
-        else if(fill_last) begin
-            vu_wdata        = {1'b1, cur_write};    //U=1 for write-allocate
+        else if(fill_last && !(FETCH_HIT && cur_write)) begin
+            vu_wdata        = {1'b1, cur_write || fill_dirty};  //U=1 for write-allocate
             vu_we[cur_way]  = 1'b1;
         end
     end
@@ -675,15 +758,26 @@ end
 always_comb begin
     lru_we    = 1'b0;
     lru_wdata = lru_wdata_hit;      //flat form (== lru_update(hit_way, lru_rdata))
-    lru_raddr = {vu_bank, (state == S_IDLE) ? grant_idx : cur_addr[11:4]};
+    lru_raddr = {vu_bank, rd_live ? grant_idx : busy_idx};
     if(scrub_fire) begin
         lru_waddr = {~vu_bank, scrub_idx[7:0]};
         lru_wdata = 6'd0;
         lru_we    = 1'b1;
     end
     else begin
-        lru_waddr = {vu_bank, (state == S_IDLE) ? bram_addr[11:4] : cur_addr[11:4]};
-        if(state == S_IDLE) begin
+        lru_waddr = {vu_bank, (state == S_IDLE || acc_if_q || dfree) ? bram_addr[11:4] : cur_addr[11:4]};
+        if(fill_new) begin
+            lru_waddr = {vu_bank, cur_addr[11:4]};
+            lru_wdata = lru_update(cur_way, fill_lru);  //FETCH_HIT: the read port is not the fill's later on
+            lru_we    = 1'b1;
+        end
+        else if(state != S_IDLE && acc_if_q) begin
+            lru_we    = run_i_hit;                      //a fetch that hit during data work
+        end
+        else if(state != S_IDLE && dfree) begin
+            lru_we    = dm_hit && (dm_ld || dm_st) && acc_d_nx;     //DATA_HIT
+        end
+        else if(state == S_IDLE) begin
             //Mark the hit way MRU on any running hit (load / inst / write-back store).
             //FLAT WE: lru_mru_qual folds every run_* factor except the compare.
             if(lru_mru_qual && (hit_w[0] || hit_w[1] || hit_w[2] || hit_w[3])) begin
@@ -691,7 +785,7 @@ always_comb begin
                 lru_wdata = lru_wdata_hit;
             end
         end
-        else if((state == S_IFILL_WAIT || state == S_DFILL_WAIT) &&
+        else if((state == S_IFILL_WAIT || (state == S_DFILL_WAIT && !FETCH_HIT)) &&
                 I_BUS.rsp_valid && I_BUS.rsp_ready &&
                 !I_BUS.rsp_fault && fill_last) begin
             lru_wdata = lru_update(cur_way, lru_rdata);
@@ -746,18 +840,25 @@ always_comb begin
             if(I_BUS.rsp_valid && I_BUS.rsp_ready && !I_BUS.rsp_fault)
                 data_we = 4'b0001 << cur_way;
         end
+        S_IRETRY: data_caddr = {bram_addr[11:4], bram_addr[3:2]};
         S_MMDATA: begin
             data_wdata = cur_wdata;
             if(cur_write) data_we = 4'b0001 << cur_addr[13:12];
         end
         default: ;
     endcase
+    if(st_fill_q) begin
+        data_caddr = {bram_addr[11:4], bram_addr[3:2]};
+        data_wdata = bram_wdata_q;
+        data_bwe   = bram_wstrb;
+        data_we    = st_dm_q ? st_way_q : (4'b0001 << cur_way);
+    end
     //Read port: live grant while RUNNING (a live mm dispatch reads its own grant index,
     //so the mm state's first cycle sees cur_*'s q); the miss-state {index,word} otherwise.
     //The write port targets the store cell (bram) in S_IDLE, else the serviced cell (cur).
     //Fill states (and S_CPY_FIN) read the victim word for the overlapped copy; the write
     //port keeps data_caddr (the fill beat). The outer select stays the S_IDLE split.
-    data_raddr = (state == S_IDLE) ? {grant_idx, grant_word} :
+    data_raddr = rd_live           ? {grant_idx, grant_word} :
                  cpy_rd_st         ? {cur_addr[11:4], cpy_ptr} : data_caddr;
     data_waddr = (state == S_IDLE) ? {bram_addr[11:4], bram_addr[3:2]} : data_caddr;
 end
@@ -815,7 +916,7 @@ cache_lru_ram_wt u_lru (
 //fresh - an accept requires two consecutive S_IDLE cycles); state gating keeps a
 //dispatched-away FSM run from re-presenting.
 wire    hit_rsp_d = (state == S_IDLE) && acc_d_q && res_d_valid;
-wire    hit_rsp_i = (state == S_IDLE) && acc_i_q && res_i_valid;
+wire    hit_rsp_i = ((state == S_IDLE) || acc_if_q) && acc_i_q && res_i_valid;
 
 //Response channel arbitration. DATA has priority over INSTRUCTION: a held/registered D
 //response must reach the waiting MA stage before a fetch response (which is only running
@@ -826,6 +927,8 @@ wire    hit_rsp_i = (state == S_IDLE) && acc_i_q && res_i_valid;
 wire    rsp_d_act = hit_rsp_d || rsp_valid_d;
 wire    rsp_i_act = hit_rsp_i || rsp_valid_i;
 wire    rsp_fetch_w = !rsp_d_act && rsp_i_act;              //D priority
+//FETCH_HIT: a fetch is answered beside the data side, not after it
+assign  PIPE_L_BUS.rsp_ivalid = rsp_i_act && (FETCH_HIT || !rsp_d_act);
 
 assign  PIPE_L_BUS.rsp_valid = rsp_d_act || rsp_i_act;
 assign  PIPE_L_BUS.rsp_fetch = rsp_fetch_w;
@@ -845,7 +948,7 @@ assign  PIPE_L_BUS.rsp_ifault = rsp_valid_i && rsp_fault_i;
 
 //Response consumes (the pipe routes rsp_ready by rsp_fetch).
 wire    cons_d = rsp_d_act && !rsp_fetch_w && PIPE_L_BUS.rsp_ready;
-wire    cons_i = rsp_i_act &&  rsp_fetch_w && PIPE_L_BUS.rsp_ready;
+wire    cons_i = PIPE_L_BUS.rsp_ivalid && PIPE_L_BUS.rsp_iready;
 
 //Z-RESOLVE STALL (the single global-stall term): the access accepted last edge is
 //dispatching into the FSM (or posting a squash ack) at the coming edge, so a new
@@ -858,14 +961,19 @@ wire    d_clean = bram_pref       ? (!bram_cacheable_d || hit) :
                   bram_is_lmmio   ? 1'b1 :
                   bram_cacheable_d ? (hit && !(bram_write && !bram_wb_mode)) :
                   1'b1;
-wire    i_clean = !bram_cacheable_i || hit;     //a squashed HIT is clean (drop-consumed);
+wire    i_clean = (!bram_cacheable_i && !acc_if_q) || hit;  //a squashed HIT is clean (drop-consumed);
                                                 //a squashed miss posts rsp_valid_i
 wire    z_ok    = !(acc_d_q || acc_i_q) || (acc_d_q ? d_clean : i_clean);
 
 //Accept (live, resolve-free apart from z_ok): registered state/flags + the live
 //request role. The accept captures (acc_*_q) at the edge are exactly valid && ready.
-wire    d_req_ready = (state == S_IDLE) && !flush_req && !rsp_valid_d && z_ok;
-wire    i_req_ready = (state == S_IDLE) && !flush_req && !rsp_valid_i && z_ok;
+//During data work no resolve term is needed: the pipe asks for the next instruction only when it has got the last one.
+wire    d_req_ready = ((state == S_IDLE) && !flush_req && !rsp_valid_d && !i_miss_wait && z_ok && d_hold_ok) || lbuf_hit;
+//A held answer needs no check either: such a request comes in the clock the pipe takes that answer.
+wire    i_req_ready = (!rsp_valid_i || FETCH_HIT) && !i_miss_wait &&
+                      ((state == S_IDLE) ? (!flush_req && z_ok) : ifree);
+//FETCH_HIT: bram_* keeps a fetch that missed during data work
+wire    bram_hold   = i_miss_wait || (acc_if_q && !run_i_hit);
 
 assign  PIPE_L_BUS.req_ready = PIPE_L_BUS.req_fetch ? i_req_ready : d_req_ready;
 
@@ -884,7 +992,7 @@ assign  o_LMMIO_EXC_WE    = acc_d_nx && PIPE_L_BUS.req_write && i_LMMIO_EXC_HIT_
 //!acc_*_nx kills the LIVE dispatch site, and z_ok kills the RESOLVE site - z_ok=1
 //with an accept pending means that access HIT, and every resolve-site state write
 //(WT store, WT store miss, fill dispatch/vic_ld) needs a miss or a WT store.
-assign  o_INV_RDY = (state == S_IDLE) && !flush_req && !wb_valid && z_ok &&
+assign  o_INV_RDY = (state == S_IDLE) && !flush_req && !wb_valid && z_ok && !i_miss_wait &&
                     !acc_d_nx && !acc_i_nx;
 wire    inv_start = i_INV_REQ && o_INV_RDY;
 
@@ -898,8 +1006,12 @@ wire    st_fill = (state == S_IFILL_REQ) || (state == S_DFILL_REQ);
 //never sees a drain beat's accept.
 //mem_pending is redundant with the state (set with every *_WAIT entry, cleared at
 //every exit; sim-asserted below), so neither handshake net reads it: one LUT each.
-wire    main_req  = st_fill || (state == S_IBYP_REQ) || (state == S_STORE_REQ) ||
-                    (state == S_DBYP_REQ);
+//nc_wait: a non-cacheable access still inside its NC_LAT clocks (flop, 0 without NC_LAT)
+logic           nc_wait;
+logic           mmtag_q;        //the clock before was S_MMTAG_WR
+logic   [3:0]   nc_cnt;
+wire    main_req  = st_fill || (state == S_STORE_REQ) ||
+                    (((state == S_IBYP_REQ) || (state == S_DBYP_REQ)) && !nc_wait);
 wire    main_wait = (state == S_IFILL_WAIT) || (state == S_IBYP_WAIT) ||
                     (state == S_DFILL_WAIT) || (state == S_STORE_WAIT) ||
                     (state == S_DBYP_WAIT);
@@ -907,8 +1019,8 @@ wire    main_fire = !drn_bus_c && main_req && I_BUS.req_ready;
 //Main FSM holds/uses the bus (registered state decode): the drain launches only off it.
 wire    main_bus  = st_fill || (state == S_IFILL_WAIT) || (state == S_DFILL_WAIT) ||
                     (state == S_STORE_REQ) || (state == S_STORE_WAIT) ||
-                    (state == S_IBYP_REQ)  || (state == S_IBYP_WAIT)  ||
-                    (state == S_DBYP_REQ)  || (state == S_DBYP_WAIT);
+                    (state == S_IBYP_REQ && !nc_wait) || (state == S_IBYP_WAIT) ||
+                    (state == S_DBYP_REQ && !nc_wait) || (state == S_DBYP_WAIT);
 //Drain launch, registered inputs only: buffer full, bus free of main traffic, no open
 //locked pair - unless the miss FSM itself waits on the buffer (S_WBUF_WAIT escape: an
 //I-miss inside a TAS window must not deadlock against the lock gate).
@@ -943,7 +1055,7 @@ wire            vic_ctl_d = bram_cacheable_d &&
                                            !bram_is_lmmio &&
                                            !(bram_write && !bram_wb_mode)));
 wire            vic_ctl_i = bram_cacheable_i && !i_I_SQUASH;
-wire            vic_pre = (acc_d_q && vic_ctl_d) || (acc_i_q && vic_ctl_i);
+wire            vic_pre = (acc_d_q && vic_ctl_d) || (acc_i_q && vic_ctl_i && !acc_if_q);
 wire            vic_ld  = vic_pre && !hit;
 
 //WB-BUFFER ALIAS GUARD: the missed line's own dirty copy still sits undrained in the
@@ -1005,6 +1117,9 @@ wire    [1:0]   mon_cls_fill  = mon_cls(fill_base[31:26],           i_MON_A2SDR,
 wire    [1:0]   mon_cls_bram  = mon_cls(bram_addr[31:26],           i_MON_A2SDR, i_MON_A3SDR);
 wire    [1:0]   mon_cls_cur   = mon_cls(cur_addr[31:26],            i_MON_A2SDR, i_MON_A3SDR);
 wire    [1:0]   mon_cls_live  = mon_cls(PIPE_L_BUS.req_addr[31:26], i_MON_A2SDR, i_MON_A3SDR);
+wire            nc_sdw_live   = PIPE_L_BUS.req_write && !PIPE_L_BUS.req_fetch && mon_cls_live[0];     //SDRAM write
+wire            nc_lat_live   = (NC_LAT != 4'd0) && !nc_sdw_live && (mon_cls_live[0] || (NC_LAT_ALL && mon_cls_live[1]));
+wire            nc_lat_bram   = (NC_LAT != 4'd0) && (mon_cls_bram[0] || (NC_LAT_ALL && mon_cls_bram[1]));
 
 //Export: the drain engine's own registered package wins while it owns the bus (one
 //2:1 per bit off a flop select - merges into ibus_arb's mux LUT). A main head raised
@@ -1085,6 +1200,27 @@ always_ff @(posedge i_CLK or negedge i_RST_n) begin
         drn_cls_q     <= 2'b00;
         lock_open_q   <= 1'b0;
         mem_pending   <= 1'b0;
+        nc_wait       <= 1'b0;
+        o_MISS_VLD    <= 1'b0;
+        o_MISS_DATA   <= 1'b0;
+        o_MISS_WB     <= 1'b0;
+        mmtag_q       <= 1'b0;
+        nc_cnt        <= 4'd0;
+        ifree         <= 1'b0;
+        acc_if_q      <= 1'b0;
+        i_miss_wait   <= 1'b0;
+        if_cached     <= 1'b0;
+        fill_new      <= 1'b0;
+        fill_lru      <= 6'd0;
+        st_ack_q      <= 1'b0;
+        dfree         <= 1'b0;
+        st_dm_q       <= 1'b0;
+        st_way_q      <= 4'd0;
+        lbuf_got      <= 4'd0;
+        st_fill_q     <= 1'b0;
+        fill_dirty    <= 1'b0;
+        lbuf_line     <= 28'd0;
+        d_hold        <= 2'd0;
         mon_pk_vld    <= 1'b0;      //package: reset drops any pended head (guide R10)
         mon_pk_cls    <= 2'b00;
         mon_pk_wr     <= 1'b0;
@@ -1152,6 +1288,51 @@ always_ff @(posedge i_CLK or negedge i_RST_n) begin
         if(I_BUS.req_valid && I_BUS.req_ready && I_BUS.req_write)
             ibyp_buf_valid <= 1'b0;
 
+        ////////  ST_ACK: a store that missed lets the pipe go one clock after a load would
+        st_ack_q <= 1'b0;
+        if(st_ack_q) begin
+            rsp_fault_d <= 1'b0;
+            rsp_valid_d <= 1'b1;
+        end
+
+        ////////  FETCH_HIT: a load takes a word of the line that is still loading
+        if(acc_d_nx && lbuf_hit) begin
+            rsp_rdata   <= dm_ld ? hit_word : lbuf[bram_addr[3:2]];
+            rsp_fault_d <= 1'b0;
+            rsp_valid_d <= 1'b1;
+        end
+        st_fill_q <= acc_d_nx && (lbuf_st || dm_st);
+        st_dm_q   <= dm_st;
+        st_way_q  <= hit_w;
+        if(st_fill_q && !st_dm_q) fill_dirty <= 1'b1;
+        if(fill_new)  fill_dirty <= 1'b0;
+        if(fill_new) lbuf_line <= cur_addr[31:4];
+        if(d_hold != 2'd0) d_hold <= d_hold - 2'd1;
+        if(fill_new || state == S_IDLE) lbuf_got <= 4'd0;
+        else if(acc_d_nx && lbuf_st)    lbuf_got[bram_addr[3:2]] <= 1'b0;
+
+        ////////  Clocks before a request (NC_LAT, NC_LAT_I)
+        mmtag_q <= (state == S_MMTAG_WR);
+        if(nc_wait) begin
+            nc_cnt <= nc_cnt - 4'd1;
+            if(nc_cnt == 4'd1) begin
+                nc_wait <= 1'b0;
+                mon_pk_vld <= 1'b1;                 //package: the head goes up now
+            end
+        end
+
+        ////////  FETCH_HIT: fetches that missed during data work wait for S_IDLE, unless they are no longer wanted
+        fill_new <= 1'b0;
+        if(acc_i_q) if_cached <= bram_cacheable_i;
+        if(acc_if_q && !run_i_hit) i_miss_wait <= 1'b1;
+        if(i_miss_wait && i_I_SQUASH && state != S_IRETRY) begin
+            i_miss_wait <= 1'b0;
+            rsp_inst    <= 16'd0;
+            rsp_pair_q  <= 1'b0;
+            rsp_fault_i <= 1'b0;
+            rsp_valid_i <= 1'b1;
+        end
+
         ////////  Access pipeline
         unique case(state)
             //RUNNING. TWO dispatch sites share this arm, never both writing state:
@@ -1169,6 +1350,9 @@ always_ff @(posedge i_CLK or negedge i_RST_n) begin
                     //Accepts stay blocked while flush_req holds; only a
                     //back-to-back CCR.CF ever waits here for the scrub.
                     if(scrub_done) flush_req <= 1'b0;
+                end
+                else if(i_miss_wait) begin
+                    if(!i_I_SQUASH) state <= S_IRETRY;
                 end
                 else if(acc_d_q) begin
                     //D resolve site. Classify-only cases already dispatched at their
@@ -1209,7 +1393,7 @@ always_ff @(posedge i_CLK or negedge i_RST_n) begin
                         end
                     end
                 end
-                else if(acc_i_q) begin
+                else if(acc_i_q && !acc_if_q) begin
                     //I resolve site (D not competing). bram_* == this fetch.
                     if(bram_cacheable_i) begin
                         if(hit) begin
@@ -1245,9 +1429,18 @@ always_ff @(posedge i_CLK or negedge i_RST_n) begin
                             rsp_valid_d <= 1'b1;
                         end
                     end
-                    else if(live_is_tagarr)  state <= S_MMTAG;
-                    else if(live_is_dataarr) state <= S_MMDATA;
+                    else if(live_is_tagarr || live_is_dataarr) begin
+                        state <= live_is_tagarr ? S_MMTAG : S_MMDATA;
+                        if(ST_ACK && PIPE_L_BUS.req_write) begin
+                            rsp_fault_d <= 1'b0;
+                            rsp_valid_d <= 1'b1;
+                        end
+                    end
                     else if(live_is_lmmio) begin
+                        if(ST_ACK && PIPE_L_BUS.req_write) begin
+                            rsp_fault_d <= 1'b0;
+                            rsp_valid_d <= 1'b1;
+                        end
                         //CCR/CCR2 write commits here (fire-and-forget, stay S_IDLE);
                         //exc-group writes pulse o_LMMIO_EXC_WE this same edge.
                         if(PIPE_L_BUS.req_write && live_is_ccr) begin
@@ -1261,7 +1454,9 @@ always_ff @(posedge i_CLK or negedge i_RST_n) begin
                     end
                     else if(!live_cacheable_d) begin
                         state <= S_DBYP_REQ;               //non-cacheable data access
-                        mon_pk_vld <= 1'b1;                //package: live-dispatch head up
+                        nc_wait  <= nc_lat_live;
+                        nc_cnt   <= NC_LAT;
+                        mon_pk_vld <= !nc_lat_live;             //package: live-dispatch head up
                         mon_pk_cls <= mon_cls_live;
                         mon_pk_wr  <= PIPE_L_BUS.req_write;
                         mon_pk_bst <= 1'b0;
@@ -1280,7 +1475,9 @@ always_ff @(posedge i_CLK or negedge i_RST_n) begin
                         end
                         else begin
                             state <= S_IBYP_REQ;    //non-cacheable fetch
-                            mon_pk_vld <= 1'b1;     //package: live-dispatch head up
+                            nc_wait    <= nc_lat_live;
+                            nc_cnt     <= (NC_LAT_I > 4'd1 && mmtag_q) ? NC_LAT_I - 4'd1 : NC_LAT_I;
+                            mon_pk_vld <= !nc_lat_live;     //package: live-dispatch head up
                             mon_pk_cls <= mon_cls_live;
                             mon_pk_wr  <= 1'b0;
                             mon_pk_bst <= 1'b0;
@@ -1344,6 +1541,7 @@ always_ff @(posedge i_CLK or negedge i_RST_n) begin
                     end
                     else begin
                         state <= (after_wb == AW_IFILL) ? S_IFILL_REQ : S_DFILL_REQ;
+                        fill_new <= FETCH_HIT && (after_wb == AW_DFILL);
                         mon_pk_vld <= 1'b1;             //package: fill head after the wait
                         mon_pk_cls <= mon_cls_fill;
                         mon_pk_wr  <= 1'b0;
@@ -1434,6 +1632,12 @@ always_ff @(posedge i_CLK or negedge i_RST_n) begin
                             rsp_fault_d <= 1'b0;
                             rsp_valid_d <= 1'b1;
                         end
+                        if(fill_first && cur_write) st_ack_q <= ST_ACK;
+                        if(FETCH_HIT) begin
+                            lbuf[fill_word]     <= I_BUS.rsp_rdata;
+                            lbuf_got[fill_word] <= !(fill_first && cur_write);
+                            if(fill_last) d_hold <= 2'd2;
+                        end
                         if(fill_last)
                             state <= cur_write ? S_ALLOC_WR : S_IDLE;
                         else begin
@@ -1459,7 +1663,8 @@ always_ff @(posedge i_CLK or negedge i_RST_n) begin
             S_STORE_WAIT: begin
                 if(I_BUS.rsp_valid && I_BUS.rsp_ready) begin
                     mem_pending <= 1'b0;
-                    rsp_valid_d <= cur_lock;     //plain WT store notify-only; locked RMW write acks
+                    if(ST_ACK) rsp_fault_d <= 1'b0;
+                    rsp_valid_d <= cur_lock || ST_ACK;  //plain WT store notify-only; locked RMW write acks
                     state       <= S_IDLE;
                 end
             end
@@ -1501,8 +1706,8 @@ always_ff @(posedge i_CLK or negedge i_RST_n) begin
                 if(I_BUS.rsp_valid && I_BUS.rsp_ready) begin
                     mem_pending <= 1'b0;
                     rsp_rdata   <= I_BUS.rsp_rdata;
-                    rsp_fault_d <= I_BUS.rsp_fault;
-                    rsp_valid_d <= !cur_write || cur_lock;//load + locked RMW write ack; plain store notify-only
+                    rsp_fault_d <= I_BUS.rsp_fault && !(ST_ACK && cur_write && !cur_lock);
+                    rsp_valid_d <= !cur_write || cur_lock || ST_ACK;//load + locked RMW write ack; plain store notify-only
                     state       <= S_IDLE;
                 end
             end
@@ -1597,6 +1802,27 @@ always_ff @(posedge i_CLK or negedge i_RST_n) begin
                 if(cpy_cnt[2] && !cpy_q_vld) state <= S_IDLE;
             end
 
+            //FETCH_HIT: the RAMs read this fetch's set now (busy_idx); it resolves again in S_IDLE as if
+            //accepted at this edge. A non-cacheable one goes straight to the bus.
+            S_IRETRY: begin
+                i_miss_wait <= 1'b0;
+                cur_is_data <= 1'b0;
+                cur_addr    <= bram_addr;
+                cur_write   <= 1'b0;
+                cur_pref    <= 1'b0;
+                cur_lock    <= 1'b0;
+                if(bram_cacheable_i) state <= S_IDLE;
+                else begin
+                    state      <= S_IBYP_REQ;
+                    nc_wait    <= nc_lat_bram;
+                    nc_cnt     <= NC_LAT_I;
+                    mon_pk_vld <= !nc_lat_bram;
+                    mon_pk_cls <= mon_cls_bram;
+                    mon_pk_wr  <= 1'b0;
+                    mon_pk_bst <= 1'b0;
+                end
+            end
+
             default: state <= S_IDLE;
         endcase
 
@@ -1682,9 +1908,14 @@ always_ff @(posedge i_CLK or negedge i_RST_n) begin
             wb_load_word <= 2'd0;                           //mm serial copy starts at word 0
             cpy_ptr      <= bram_addr[3:2];                 //overlapped copy wraps from the missed word
             cpy_cnt      <= 3'd0;
+            fill_lru     <= lru_rdata;
         end
+        o_MISS_VLD  <= vic_ld;
+        o_MISS_DATA <= bram_is_data;
+        o_MISS_WB   <= victim_dirty;
         if(vic_ld) begin
             state <= vic_state_nx;                  //shared drain/wbuf/fill select
+            fill_new <= FETCH_HIT && (vic_state_nx == S_DFILL_REQ);
             //package mirror of the SAME select (runs after the case, like state):
             //a buffer wait raises nothing yet (the drain engine carries its own
             //package), a fill raises the fill head (fill_base loads THIS edge, so
@@ -1731,6 +1962,7 @@ always_ff @(posedge i_CLK or negedge i_RST_n) begin
         //The cache ALWAYS captures something: D when present, else the IF fetch_pc
         //(driven even when I req_valid is low) - the unconditional read-ahead that
         //keeps hits back-to-back. The RAMs capture the same live index this edge.
+        if(!bram_hold) begin
         bram_is_data <= grant_d;
         bram_addr    <= PIPE_L_BUS.req_addr;                //SINGLE source (the shared AGU)
         bram_write   <= grant_d && PIPE_L_BUS.req_write;
@@ -1747,14 +1979,26 @@ always_ff @(posedge i_CLK or negedge i_RST_n) begin
         bram_is_dataarr <= PIPE_L_BUS.req_addr[31:24] == 8'hF1;
         bram_is_ccr     <= PIPE_L_BUS.req_addr == ADDR_CCR;
         bram_is_ccr2    <= PIPE_L_BUS.req_addr == ADDR_CCR2_P4;
+        end
 
         //Pair freshness + accept captures for the coming resolve edge. A swap
         //edge poisons the pair like an FSM excursion: its RAM read used the
         //dying bank, so a live re-presented store/fetch must not resolve on it
         //(a hit there would resurrect a flushed line into the fresh bank).
-        resq_q  <= (state == S_IDLE) && !flush_swap;
-        acc_d_q <= acc_d_nx;
-        acc_i_q <= acc_i_nx;
+        resq_q  <= ((rd_live && !bram_hold) || (state == S_IRETRY)) && !flush_swap;
+        acc_d_q <= acc_d_nx && !lbuf_hit;
+        acc_i_q <= acc_i_nx || (state == S_IRETRY && bram_cacheable_i);
+        acc_if_q <= acc_i_nx && (state != S_IDLE);
+
+        ////////  DATA_HIT: the same for data accesses, while a data line is loading
+        dfree <= DATA_HIT && (((state == S_DFILL_REQ || state == S_DFILL_WAIT) && (!wait_to_wbuf || cpy_cnt[2])) ||
+                           (state == S_ALLOC_WR));
+
+        ////////  FETCH_HIT: data work that leaves the lookup ports free from the next clock on. One clock late
+        //by design - it stays up in the first idle clock, where it changes nothing.
+        ifree <= FETCH_HIT && if_cached &&
+                 (((state == S_DFILL_REQ || state == S_DFILL_WAIT) && (!wait_to_wbuf || cpy_cnt[2])) ||
+                  (state == S_ALLOC_WR) || (state == S_DBYP_REQ) || (state == S_DBYP_WAIT));
     end end
 end
 endmodule

@@ -1,5 +1,5 @@
 <!--
-  ikacore_CV1k MRA - Ibara (Japan, 2005/03/22 MASTER VER..).
+  ikacore_CV1k_pope MRA - Ibara (Japan, 2005/03/22 MASTER VER..).
   Converted from the community MRA (same set, zip names, CRCs and
   <about>) to the DDR3-direct delivery format, 2026-09-17.
 
@@ -27,13 +27,13 @@
                                           the boot ROM expects)
 -->
 <misterromdescription>
-    <about author="ika-musume" source="https://github.com/ika-musume/ikacore_CV1k"/>
+    <about author="ika-musume" source="https://github.com/CoffeePope/ikacore_CV1k_pope"/>
     <name>Ibara (Japan, 2005/03/22 MASTER VER..)</name>
     <setname>ibarao</setname>
     <year>2005</year>
     <manufacturer>Cave</manufacturer>
     <category>Shooter</category>
-    <rbf>ikacore_CV1k</rbf>
+    <rbf>ikacore_CV1k_pope</rbf>
 
     <rom index="1" address="0x34400000" zip="ibarao.zip|ibara.zip" md5="none">
         <part name="u2" crc="55840976"/>

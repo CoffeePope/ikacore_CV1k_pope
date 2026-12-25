@@ -17,6 +17,9 @@
 module CV1k_ymz770c #(
     parameter integer CORE_CLOCK_MULTIPLE = 1,
     parameter integer INITIALIZATION_XI_CYCLES = 262144,
+    // 1: voices and sequences work in steps of 32 samples (2 ms), as measured
+    // on a board; see CV1k_ymz770c_decoder.sv
+    parameter logic STEP_2MS = 1'b0,
     // DDR3 word bases of the two YMZ ROM slots.  These defaults are the
     // stand-alone bench's (CV1k_ymz770c_ddr_model.sv matches them);
     // ikacore_CV1k.sv overrides both from its one memory-map table.
@@ -160,6 +163,8 @@ module CV1k_ymz770c #(
 
     logic [SAMPLE_WIDTH-1:0] sample_count;
     logic sample_tick;
+    logic [4:0] step_count;
+    wire step_tick = sample_tick && (step_count == 5'd31);
     logic rate_32k_q;
     wire decoder_rate_32k;
     assign o_rate_32k = decoder_rate_32k;
@@ -168,9 +173,11 @@ module CV1k_ymz770c #(
         if (!core_rst_n) begin
             sample_count <= '0;
             sample_tick <= 1'b0;
+            step_count <= 5'd0;
             rate_32k_q <= 1'b0;
         end else if (core_en) begin
             sample_tick <= 1'b0;
+            if (sample_tick) step_count <= step_count + 5'd1;
             if (!core_ready || rate_32k_q != decoder_rate_32k) begin
                 sample_count <= '0;
                 rate_32k_q <= decoder_rate_32k;
@@ -200,9 +207,10 @@ module CV1k_ymz770c #(
     wire [7:0] master_volume;
     wire [2:0] boost, clip;
 
-    CV1k_ymz770c_control u_control (
+    CV1k_ymz770c_control #(.STEP_2MS(STEP_2MS)) u_control (
         .i_clk(i_core_clk), .i_rst_n(core_rst_n), .i_ce(core_en),
         .i_ready(core_ready), .i_sample_tick(sample_tick),
+        .i_step_tick(step_tick),
         .i_host_valid(host_event_valid), .o_host_ready(host_event_ready),
         .i_host_ad(host_event_ad), .i_host_data(host_event_data),
         .o_meta_entry(control_meta_entry), .i_meta_data(control_meta_data),
@@ -232,9 +240,10 @@ module CV1k_ymz770c #(
     wire [143:0] voice_l, voice_r;
     wire [7:0] voice_valid;
 
-    CV1k_ymz770c_decoder u_decoder (
+    CV1k_ymz770c_decoder #(.STEP_2MS(STEP_2MS)) u_decoder (
         .i_clk(i_core_clk), .i_rst_n(core_rst_n), .i_ce(core_en),
         .i_ready(core_ready), .i_sample_tick(sample_tick),
+        .i_step_tick(step_tick),
         .i_voice_start(voice_start), .i_voice_stop(voice_stop),
         .i_phrase(phrase), .i_volume2(volume2), .i_pan(pan), .i_loop(loop),
         .o_voice_done(voice_done), .o_meta_entry(decoder_meta_entry),

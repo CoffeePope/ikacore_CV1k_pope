@@ -17,6 +17,7 @@ set_global_assignment -name SYSTEMVERILOG_FILE rtl/HS3/cpu_core/int_pipe_mem.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/HS3/cpu_core/int_pipe.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/HS3/cpu_core/ctrl_reg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/HS3/cpu_core/exc_handler.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/HS3/cpu_core/cpu_gov.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/HS3/cpu_core/cpu_core.sv
 
 # --- SH7709S peripherals + chip top ---

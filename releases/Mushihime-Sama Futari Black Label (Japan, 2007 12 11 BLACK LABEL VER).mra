@@ -1,0 +1,36 @@
+<!--
+  ikacore_CV1k_pope MRA - Mushihime-Sama Futari Black Label (Japan, 2007/12/11 BLACK LABEL VER)
+  Same layout as the other game files here: u2 (NAND) and u23/u24 (sound)
+  go straight to DDR3 through address=, and u4 (program) is sent last,
+  because its download releases the CPU.  u4: a 2 MB flash, sent twice to fill the 4 MB window.
+-->
+<misterromdescription>
+    <about author="ika-musume" source="https://github.com/CoffeePope/ikacore_CV1k_pope"/>
+    <name>Mushihime-Sama Futari Black Label (Japan, 2007/12/11 BLACK LABEL VER)</name>
+    <setname>futariblj</setname>
+    <parent>futaribl</parent>
+    <year>2007</year>
+    <manufacturer>Cave (AMI license)</manufacturer>
+    <category>Shooter</category>
+    <rbf>ikacore_CV1k_pope</rbf>
+
+    <rom index="1" address="0x34400000" zip="futariblj.zip|futaribl.zip" md5="none">
+        <part name="futariblk_u2" crc="08c6fd62"/>
+    </rom>
+
+    <rom index="2" address="0x3C800000" zip="futariblj.zip|futaribl.zip" md5="none">
+        <part name="u23" crc="39f1e1f4"/>
+        <part repeat="0x400000">00</part>
+        <part name="u24" crc="c631a766"/>
+        <part repeat="0x400000">00</part>
+    </rom>
+
+    <nvram index="3" size="135680"/>
+
+    <rom index="0" zip="futariblj.zip|futaribl.zip" md5="none">
+        <part name="futariblk_u4" crc="b9467b6d"/>
+        <part name="futariblk_u4" crc="b9467b6d"/>
+    </rom>
+
+    <buttons names="B1,B2,B3,B4,Start,Coin,Test,Service,Save State" default="A,B,X,Y,Start,R,L,Select"/>
+</misterromdescription>

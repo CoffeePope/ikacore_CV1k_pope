@@ -68,7 +68,9 @@ module CV1k_ymz770c_rom_frontend #(
     logic [STREAM_ADDR_WIDTH:0] stream_used [0:STREAMS-1];
     logic [22:0] stream_next [0:STREAMS-1];
     logic stream_active [0:STREAMS-1];
-    logic stream_gen [0:STREAMS-1];
+    // Two bits: with one, a disable and a set during the same refill cancel out,
+    // and the rest of that refill, old data, goes in front of the new stream.
+    logic [1:0] stream_gen [0:STREAMS-1];
 
     assign o_decoder_level = 12'(stream_used[i_decoder_level_id]);
     assign o_sequence_level = 12'(stream_used[i_sequence_level_id]);
@@ -97,7 +99,7 @@ module CV1k_ymz770c_rom_frontend #(
     logic [31:0] meta_stage;
     logic target_meta;
     logic [3:0] target_stream;
-    logic target_gen;
+    logic [1:0] target_gen;
     logic [2:0] first_skip;
     logic first_word;
     logic [3:0] scan_id;
@@ -156,7 +158,7 @@ module CV1k_ymz770c_rom_frontend #(
             o_cmd_len <= 11'd64;
             target_meta <= 1'b1;
             target_stream <= 4'd0;
-            target_gen <= 1'b0;
+            target_gen <= 2'd0;
             first_skip <= 3'd0;
             first_word <= 1'b1;
             scan_id <= 4'd0;
@@ -171,7 +173,7 @@ module CV1k_ymz770c_rom_frontend #(
                 stream_used[k] <= 11'd0;
                 stream_next[k] <= 23'd0;
                 stream_active[k] <= 1'b0;
-                stream_gen[k] <= 1'b0;
+                stream_gen[k] <= 2'd0;
             end
         end else if (i_ce) begin
             o_cmd_valid <= 1'b0;
@@ -195,12 +197,12 @@ module CV1k_ymz770c_rom_frontend #(
                 stream_used[i_stream_set_id] <= 11'd0;
                 stream_next[i_stream_set_id] <= i_stream_set_addr;
                 stream_active[i_stream_set_id] <= 1'b1;
-                stream_gen[i_stream_set_id] <= ~stream_gen[i_stream_set_id];
+                stream_gen[i_stream_set_id] <= stream_gen[i_stream_set_id] + 2'd1;
             end
             if (i_stream_disable) begin
                 stream_active[i_stream_disable_id] <= 1'b0;
                 stream_used[i_stream_disable_id] <= 11'd0;
-                stream_gen[i_stream_disable_id] <= ~stream_gen[i_stream_disable_id];
+                stream_gen[i_stream_disable_id] <= stream_gen[i_stream_disable_id] + 2'd1;
             end
 
             // Keep every stream's occupancy exact when a decoder read and a
@@ -287,7 +289,8 @@ module CV1k_ymz770c_rom_frontend #(
                 if (target_meta) begin
                     meta_stage <= meta_wd;
                     meta_wr_addr <= meta_wr_addr + 11'd1;
-                end else if (push_stream) begin
+                end else if (push_stream && !(i_stream_set && i_stream_set_id == target_stream)) begin
+                    // (a stream set on this very edge must keep its new address)
                     stream_mem[{target_stream, stream_wp[target_stream]}] <= logical_byte;
                     stream_wp[target_stream] <= stream_wp[target_stream] + 10'd1;
                     stream_next[target_stream] <= stream_next[target_stream] + 23'd1;

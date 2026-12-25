@@ -29,7 +29,18 @@
 module HS3 #(
     parameter [31:0] RESET_PC    = 32'hA000_0000,
     parameter        BIG_ENDIAN  = 1'b1,
-    parameter        DISABLE_CEN = 1'b1
+    parameter        DISABLE_CEN = 1'b1,
+    //CV1000 board timing, see cache.sv (all 0 = the plain core)
+    parameter [3:0]  NC_LAT      = 4'd0,
+    parameter        NC_LAT_ALL  = 1'b0,
+    parameter        BREQ_FALL   = 1'b0,    //see bsc.sv
+    parameter [3:0]  NC_LAT_I    = NC_LAT,
+    parameter        FETCH_HIT   = 1'b0,
+    parameter        DATA_HIT    = 1'b0,
+    parameter        ST_ACK      = 1'b0,    //see cache.sv and int_pipe.sv
+    parameter        PR_FWD      = 1'b0,    //see int_pipe.sv
+    parameter        MUL_EARLY   = 1'b0,
+    parameter        GOV         = 1'b0     //see cpu_gov.sv
 ) (
     /* CLOCK AND RESET */
     input   wire            i_POR_n,    //RESETP pin (power-on reset)
@@ -247,6 +258,10 @@ IBus_2          PBUS2_PORT();       //Peripheral bus 2: BSC -> ioport   (0x04000
 IBus_2          PBUS2_DMAC();       //Peripheral bus 2: BSC -> dmac     (0x04000020-77)
 
 wire            dmac_hold;          //DMAC transfer-unit / burst bus hold
+wire            own_dma;            //the DMAC has the bus
+wire            bus_away;           //refresh or another bus master has it
+logic           ckio_rise;          //a bus cycle starts with this clock
+always_ff @(posedge i_CLK) if(cen) ckio_rise <= bus_pcen;
 //transaction-port EREQ launch package: cache tracker -> arb mux -> BSC cone
 wire            mon_cpu_vld,  mon_cpu_cgen, mon_cpu_csdr;
 wire            mon_cpu_wr,   mon_cpu_bst;
@@ -278,7 +293,8 @@ ibus_arb u_arb (
     .o_MON_CGEN             (mon_pkg_cgen               ),
     .o_MON_CSDR             (mon_pkg_csdr               ),
     .o_MON_WRC              (mon_pkg_wr                 ),
-    .o_MON_BSTC             (mon_pkg_bst                )
+    .o_MON_BSTC             (mon_pkg_bst                ),
+    .o_OWN_DMA              (own_dma                    )
 );
 
 ibus_splitter u_split (
@@ -316,7 +332,8 @@ wire            mcs0_cs0;           //MCSCR0 decodes area 0: CS0 pad may switch
 wire            cs0_bsc;            //BSC's own CS0 view (pre-MCS0 pad merge)
 
 bsc #(
-    .BIG_ENDIAN             (BIG_ENDIAN                 )
+    .BIG_ENDIAN             (BIG_ENDIAN                 ),
+    .BREQ_FALL              (BREQ_FALL                  )
 ) u_bsc (
     .i_POR_n                (rst_por_n                  ),  //regs/engine/refresh survive manual reset (p.297)
     .i_RST_n                (rst_all_n                  ),  //front-end handshake only
@@ -392,6 +409,7 @@ bsc #(
     .o_MCS0_CS0             (mcs0_cs0                   ),
     .o_DACK_WIN             (dack_win                   ),
     .o_REF_PEND             (ref_pend                   ),
+    .o_BUS_AWAY             (bus_away                   ),
 
     .o_RCMI_REQ             (rcmi_req                   ),
     .o_ROVI_REQ             (rovi_req                   )
@@ -422,7 +440,16 @@ wire            int_ack, nmi_ack;
 
 cpu_core #(
     .RESET_PC               (RESET_PC                   ),
-    .BIG_ENDIAN             (BIG_ENDIAN                 )
+    .BIG_ENDIAN             (BIG_ENDIAN                 ),
+    .NC_LAT                 (NC_LAT                     ),
+    .NC_LAT_ALL             (NC_LAT_ALL                 ),
+    .NC_LAT_I               (NC_LAT_I                   ),
+    .FETCH_HIT              (FETCH_HIT                  ),
+    .DATA_HIT               (DATA_HIT                   ),
+    .ST_ACK                 (ST_ACK                     ),
+    .PR_FWD                 (PR_FWD                     ),
+    .MUL_EARLY              (MUL_EARLY                  ),
+    .GOV                    (GOV                        )
 ) u_cpu (
     .i_POR_n                (rst_por_n                  ),
     .i_RST_n                (rst_man_n                  ),
@@ -437,6 +464,8 @@ cpu_core #(
     .o_MON_BST              (mon_cpu_bst                ),
     .i_MON_A2SDR            (mon_a2sdr                  ),
     .i_MON_A3SDR            (mon_a3sdr                  ),
+    .i_CKIO_RISE            (ckio_rise                  ),
+    .i_BUS_AWAY             (bus_away || own_dma        ),
 
     .i_NMI_VALID            (nmi_valid                  ),
     .i_NMI_BLMSK            (nmi_blmsk                  ),

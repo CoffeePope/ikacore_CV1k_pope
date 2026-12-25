@@ -1,0 +1,36 @@
+<!--
+  ikacore_CV1k_pope MRA - Espgaluda II (Japan, 2005/11/14 MASTER VER, newer CV1000-B PCB)
+  Same layout as the other game files here: u2 (NAND) and u23/u24 (sound)
+  go straight to DDR3 through address=, and u4 (program) is sent last,
+  because its download releases the CPU.  u4: a 2 MB flash, sent twice to fill the 4 MB window.
+-->
+<misterromdescription>
+    <about author="ika-musume" source="https://github.com/CoffeePope/ikacore_CV1k_pope"/>
+    <name>Espgaluda II (Japan, 2005/11/14 MASTER VER, newer CV1000-B PCB)</name>
+    <setname>espgal2a</setname>
+    <parent>espgal2</parent>
+    <year>2005</year>
+    <manufacturer>Cave (AMI license)</manufacturer>
+    <category>Shooter</category>
+    <rbf>ikacore_CV1k_pope</rbf>
+
+    <rom index="1" address="0x34400000" zip="espgal2a.zip|espgal2.zip" md5="none">
+        <part name="u2" crc="222f58c7"/>
+    </rom>
+
+    <rom index="2" address="0x3C800000" zip="espgal2a.zip|espgal2.zip" md5="none">
+        <part name="u23" crc="b9a10c22"/>
+        <part repeat="0x400000">00</part>
+        <part name="u24" crc="c76b1ec4"/>
+        <part repeat="0x400000">00</part>
+    </rom>
+
+    <nvram index="3" size="135680"/>
+
+    <rom index="0" zip="espgal2a.zip|espgal2.zip" md5="none">
+        <part name="espgal2a_u4" crc="843608b8"/>
+        <part name="espgal2a_u4" crc="843608b8"/>
+    </rom>
+
+    <buttons names="B1,B2,B3,B4,Start,Coin,Test,Service,Save State" default="A,B,X,Y,Start,R,L,Select"/>
+</misterromdescription>

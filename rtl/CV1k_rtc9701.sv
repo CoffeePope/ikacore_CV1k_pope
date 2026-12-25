@@ -10,7 +10,10 @@
 // Ah EEPROM read, 6h write-enable = ignored), then repeating RTC 12-bit
 // address+data frames in cycle mode, or an EEPROM {seg,addr,0} field followed
 // by 16 data bits.  DI is sampled on the clock rise and DO is updated on the
-// fall; Busy is not modelled, so DO reads Ready outside a read mode.  The
+// fall.  From CE high to the first clock rise DO tells Ready (1) or, with
+// BUSY = 1, Busy (0): while an EEPROM word is being stored, and in the last
+// 7.8125 ms of every second, when the calendar carries (application manual,
+// section 8).  The games ask for this before every access.  The
 // calendar is a BCD carry chain off i_TICK with the manual's month lengths
 // and leap rule, seeded by i_SET from the host clock.  The EEPROM is one
 // 256x16 block powered up all-FF (fresh chip) with a single write port muxed
@@ -18,7 +21,12 @@
 // read ports (serial engine / host save face) on the dual-port M10K.
 //============================================================================
 
-module CV1k_rtc9701 #(parameter integer TICKS_PER_SEC = 32768) (
+module CV1k_rtc9701 #(
+    parameter integer TICKS_PER_SEC = 32768,
+    parameter         BUSY          = 1'b0,
+    parameter integer WRITE_TICKS   = 164,  // 5 ms to store a word (typical; 10 ms at most)
+    parameter integer CARRY_TICKS   = 256   // 7.8125 ms
+) (
     input  wire        i_CLK,
     input  wire        i_RST_n,
     input  wire        i_CKIO_PCEN,     // CPLD serial regs move only on PCEN
@@ -88,6 +96,14 @@ module CV1k_rtc9701 #(parameter integer TICKS_PER_SEC = 32768) (
     end
 
     //------------------------------------------------------------------
+    // Busy: a word is being stored, or the calendar is about to carry
+    //------------------------------------------------------------------
+    localparam [31:0] CB_AT = TICKS_PER_SEC - CARRY_TICKS;
+    localparam [31:0] WT    = WRITE_TICKS;
+    reg  [8:0] ee_busy_cnt;
+    wire       ready = !BUSY || ((ee_busy_cnt == 9'd0) && (tick_cnt < CB_AT[TCW-1:0]));
+
+    //------------------------------------------------------------------
     // serial engine
     //------------------------------------------------------------------
     localparam [2:0] S_MODE = 3'd0,   // collecting the 4-bit mode nibble
@@ -106,6 +122,7 @@ module CV1k_rtc9701 #(parameter integer TICKS_PER_SEC = 32768) (
     reg  [15:0] ee_wdata;
     reg         ee_ld1, ee_ld2;       // ee_addr valid -> qa valid -> outsh load
     reg         ser_we;               // serial EEPROM write strobe
+    reg         clocked;              // SCLK has risen since CE went high
     reg         rtc_we;               // serial RTC register write strobe
     reg  [7:0]  rtc_wdata;
 
@@ -147,7 +164,10 @@ module CV1k_rtc9701 #(parameter integer TICKS_PER_SEC = 32768) (
             rtc_addr <= 4'd0; ee_addr <= 8'd0; ee_wdata <= 16'd0;
             ee_ld1 <= 1'b0; ee_ld2 <= 1'b0; ser_we <= 1'b0; rtc_we <= 1'b0; rtc_wdata <= 8'd0;
             o_DO   <= 1'b1; o_DIRTY <= 1'b0;
+            clocked <= 1'b0; ee_busy_cnt <= 9'd0;
         end else begin
+            if (ser_we)                                ee_busy_cnt <= WT[8:0];
+            else if (i_TICK && (ee_busy_cnt != 9'd0))  ee_busy_cnt <= ee_busy_cnt - 9'd1;
             ser_we  <= 1'b0;
             rtc_we  <= 1'b0;
             o_DIRTY <= 1'b0;
@@ -165,8 +185,11 @@ module CV1k_rtc9701 #(parameter integer TICKS_PER_SEC = 32768) (
                 if (!i_CE || ce_rise) begin
                     state  <= S_MODE;
                     bitcnt <= 5'd0;
-                    o_DO   <= 1'b1;              // Ready
+                    clocked <= 1'b0;
+                    o_DO   <= ready;
                 end else if (sclk_rise) begin
+                    clocked <= 1'b1;
+                    if (!clocked) o_DO <= 1'b1;  // Hi-Z from here on, read as 1
                     sh     <= {sh[13:0], i_DI};
                     bitcnt <= bitcnt + 5'd1;
 
@@ -225,9 +248,9 @@ module CV1k_rtc9701 #(parameter integer TICKS_PER_SEC = 32768) (
                         o_DO  <= outsh[15];
                         outsh <= {outsh[14:0], 1'b0};
                     end else begin
-                        o_DO  <= 1'b1;                // Ready
+                        o_DO  <= clocked | ready;
                     end
-                end
+                end else if (!clocked) o_DO <= ready;
             end
         end
     end

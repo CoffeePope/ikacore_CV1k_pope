@@ -1,0 +1,35 @@
+<!--
+  ikacore_CV1k_pope MRA - Ibara Kuro Black Label (Japan, 2006/02/06. MASTER VER.)
+  Same layout as the other game files here: u2 (NAND) and u23/u24 (sound)
+  go straight to DDR3 through address=, and u4 (program) is sent last,
+  because its download releases the CPU.  u4: a 2 MB flash, sent twice to fill the 4 MB window.
+-->
+<misterromdescription>
+    <about author="ika-musume" source="https://github.com/CoffeePope/ikacore_CV1k_pope"/>
+    <name>Ibara Kuro Black Label (Japan, 2006/02/06. MASTER VER.)</name>
+    <setname>ibarablk</setname>
+    <year>2006</year>
+    <manufacturer>Cave (AMI license)</manufacturer>
+    <category>Shooter</category>
+    <rbf>ikacore_CV1k_pope</rbf>
+
+    <rom index="1" address="0x34400000" zip="ibarablk.zip" md5="none">
+        <part name="ibarablk_u2" crc="5e46be44"/>
+    </rom>
+
+    <rom index="2" address="0x3C800000" zip="ibarablk.zip" md5="none">
+        <part name="u23" crc="a436bb22"/>
+        <part repeat="0x400000">00</part>
+        <part name="u24" crc="d11ab6b6"/>
+        <part repeat="0x400000">00</part>
+    </rom>
+
+    <nvram index="3" size="135680"/>
+
+    <rom index="0" zip="ibarablk.zip" md5="none">
+        <part name="ibarablk_u4" crc="ee1f1f77"/>
+        <part name="ibarablk_u4" crc="ee1f1f77"/>
+    </rom>
+
+    <buttons names="B1,B2,B3,B4,Start,Coin,Test,Service,Save State" default="A,B,X,Y,Start,R,L,Select"/>
+</misterromdescription>

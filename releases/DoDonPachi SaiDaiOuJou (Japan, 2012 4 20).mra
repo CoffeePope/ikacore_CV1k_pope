@@ -1,0 +1,35 @@
+<!--
+  ikacore_CV1k_pope MRA - DoDonPachi SaiDaiOuJou (Japan, 2012/ 4/20)
+  Same layout as the other game files here: u2 (NAND) and u23/u24 (sound)
+  go straight to DDR3 through address=, and u4 (program) is sent last,
+  because its download releases the CPU.  u4: a 4 MB flash, sent once.
+  This dump has 256 bytes past the end of u4, u23 and u24; length= drops them.
+-->
+<misterromdescription>
+    <about author="ika-musume" source="https://github.com/CoffeePope/ikacore_CV1k_pope"/>
+    <name>DoDonPachi SaiDaiOuJou (Japan, 2012/ 4/20)</name>
+    <setname>ddpsdoj</setname>
+    <year>2012</year>
+    <manufacturer>Cave</manufacturer>
+    <category>Shooter</category>
+    <rbf>ikacore_CV1k_pope</rbf>
+
+    <rom index="1" address="0x34400000" zip="ddpsdoj.zip" md5="none">
+        <part name="u2" crc="668e4cd6"/>
+    </rom>
+
+    <rom index="2" address="0x3C800000" zip="ddpsdoj.zip" md5="none">
+        <part name="u23" crc="ac94801c" length="0x400000"/>
+        <part repeat="0x400000">00</part>
+        <part name="u24" crc="f593045b" length="0x400000"/>
+        <part repeat="0x400000">00</part>
+    </rom>
+
+    <nvram index="3" size="135680"/>
+
+    <rom index="0" zip="ddpsdoj.zip" md5="none">
+        <part name="u4" crc="e2a4411c" length="0x400000"/>
+    </rom>
+
+    <buttons names="B1,B2,B3,B4,Start,Coin,Test,Service,Save State" default="A,B,X,Y,Start,R,L,Select"/>
+</misterromdescription>

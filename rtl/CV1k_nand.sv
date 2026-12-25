@@ -28,7 +28,9 @@
 // register AND the program input register - 80h sweeps it to all-ones, the
 // CPU's bytes merge into it, 10h streams it out.  Busy
 // time is the DDR3 train only: no tPROG/tBERS emulation, R/B# falls on the
-// confirm command and rises when the last word is acked.  WP# only colours
+// confirm command and rises when the last word is acked - for a page read
+// not before T_R clocks have passed, the chip's own read time.  The games
+// spin on R/B#, so that time is theirs in full.  WP# only colours
 // the status byte.  o_DIRTY pulses after a program/erase inside BLOCK 1
 // (rows 64..127 = the .nvm save window, 2026-09-06 user decision); writes
 // outside it reach DDR3 but are not saved.
@@ -71,7 +73,10 @@
 module CV1k_nand #(
     // DDR3 word base of the staged U2 image (byte 0x0400_0000 >> 3).  The HPS
     // loader stages the 128 MB dump here; overridable per integration.
-    parameter [28:0] NAND_BASE_W = 29'h0080_0000
+    parameter [28:0] NAND_BASE_W = 29'h0080_0000,
+    // shortest page read, in i_CLK clocks from the 30h command (0 = as fast
+    // as DDR3 answers)
+    parameter [11:0] T_R = 12'd0
 )(
     input  wire        i_CLK,
     input  wire        i_RST_n,
@@ -194,6 +199,7 @@ module CV1k_nand #(
     reg [1:0]  addr_cnt;              // 0..3 address cycles
     reg [2:0]  id_ptr;               // 0..4 read-ID pointer
     reg [8:0]  rst_cnt;
+    reg [11:0] tr_cnt;                // rest of T_R
 
     // page register (fetched whole; streamed from col_addr)
     localparam [1:0] F_REQ=2'd0, F_RECV=2'd1;
@@ -238,7 +244,7 @@ module CV1k_nand #(
     wire [15:0] base_row = (mode == M_ERSADDR) ? {row_addr[15:6], 6'd0} : row_addr;
     wire [28:0] base_w   = NAND_BASE_W + {base_row, 8'd0} + {base_row, 3'd0};
 
-    wire busy = (mode == M_BUSY) || wbusy || (rst_cnt != 9'd0);
+    wire busy = (mode == M_BUSY) || wbusy || (rst_cnt != 9'd0) || (tr_cnt != 12'd0);
     assign o_Rb_n = ~busy;
 
     //------------------------------------------------------------------
@@ -332,7 +338,7 @@ module CV1k_nand #(
     // snapshot read: page halves off the registered array read, register
     // words combinational.  Word 0x214 packs the command state, 0x215 the
     // latched address, 0x216 the live pointers; 0x217 is reserved.  Not in
-    // the image, and why: wbusy / ws_act / rst_cnt / recv_cnt / fstate are
+    // the image, and why: wbusy / ws_act / rst_cnt / tr_cnt / recv_cnt / fstate are
     // all provably at their idle value under o_ss_safe, and we_d / re_d are
     // the WE#/RE# edge history of strobes the parked CPU cannot drive.
     //------------------------------------------------------------------
@@ -372,7 +378,7 @@ module CV1k_nand #(
             sw_act <= 1'b1; sw_cnt <= 9'd0;              // power-on clear
             sw_start_q <= 1'b0;
             ws_act <= 1'b0; ws_cnt <= 9'd0;
-            wbusy  <= 1'b0; rst_cnt <= RST_BUSY;
+            wbusy  <= 1'b0; rst_cnt <= RST_BUSY; tr_cnt <= 12'd0;
             o_DIRTY <= 1'b0;
             we_d <= 1'b1; re_d <= 1'b1;
             dout_reg <= 8'h00; oe_hold <= 2'd0;
@@ -396,6 +402,7 @@ module CV1k_nand #(
             we_d <= i_We_n;
             re_d <= i_Re_n;
             if (rst_cnt != 9'd0) rst_cnt <= rst_cnt - 9'd1;
+            if (tr_cnt != 12'd0) tr_cnt <= tr_cnt - 12'd1;
 
             // ---- command / address latch on WE# rising (chip enabled) ----
             if (we_rise && !i_Ce_n) begin
@@ -403,11 +410,13 @@ module CV1k_nand #(
                     case (i_Dq)
                         8'hFF: if (!wbusy) begin
                                    mode <= M_IDLE; rst_cnt <= RST_BUSY; addr_cnt <= 2'd0;
+                                   tr_cnt <= 12'd0;
                                end
                         8'h90: begin mode <= M_ID;   id_ptr <= 3'd0; addr_cnt <= 2'd0; end
                         8'h70: begin mode <= M_STATUS; end
                         8'h00: begin mode <= M_ADDR; addr_cnt <= 2'd0; end
-                        8'h30: begin mode <= M_BUSY; fstate <= F_REQ; recv_cnt <= 9'd0; end
+                        8'h30: begin mode <= M_BUSY; fstate <= F_REQ; recv_cnt <= 9'd0;
+                                     tr_cnt <= T_R; end
                         8'h05: begin mode <= M_RDCOL; addr_cnt <= 2'd0; end
                         8'hE0: begin mode <= M_STREAM; col_ctr <= col_addr; end
                         8'h80: begin mode <= M_PROG; addr_cnt <= 2'd0; end
@@ -592,7 +601,7 @@ module CV1k_nand #(
     // erase train, no reset sweep - which is also the proof that the c102
     // <-> c153 bridge FIFOs hold nothing (rq_busy covers both directions)
     assign o_ss_safe = !((mode == M_BUSY) || wbusy || ws_act || rq_busy
-                         || (rst_cnt != 9'd0));
+                         || (rst_cnt != 9'd0) || (tr_cnt != 12'd0));
 
     // completion toggle back from c153 (write trains)
     reg        wr_done_t;                 // launched in c153 (below)

@@ -1,5 +1,5 @@
 <!--
-  ikacore_CV1k MRA - Pink Sweets: Ibara Sorekara (Japan, 2006/04/06 MASTER VER...).
+  ikacore_CV1k_pope MRA - Pink Sweets: Ibara Sorekara (Japan, 2006/04/06 MASTER VER...).
 
   Rom order is deliberate - DDR3 first, index 0 LAST.  Index 0's download
   is what finally releases the CPU, so every image is in place before the
@@ -17,13 +17,13 @@
                                           the boot ROM expects)
 -->
 <misterromdescription>
-    <about author="ika-musume" source="https://github.com/ika-musume/ikacore_CV1k"/>
+    <about author="ika-musume" source="https://github.com/CoffeePope/ikacore_CV1k_pope"/>
     <name>Pink Sweets: Ibara Sorekara (Japan, 2006/04/06 MASTER VER...)</name>
     <setname>pinkswtsa</setname>
     <year>2006</year>
     <manufacturer>Cave (AMI license)</manufacturer>
     <category>Shooter</category>
-    <rbf>ikacore_CV1k</rbf>
+    <rbf>ikacore_CV1k_pope</rbf>
 
     <rom index="1" address="0x34400000" zip="pinkswtsa.zip|pinkswts.zip" md5="none">
         <part name="pnkswtsa_u2" crc="829a862e"/>

@@ -1,12 +1,28 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 `default_nettype none
 
-module CV1k_ymz770c_decoder (
+module CV1k_ymz770c_decoder #(
+    // 1: the voices work in steps of 32 samples (2 ms), as a real board does.
+    // Measured in the sound of a Mushihimesama Futari 1.5 board: sounds that
+    // the game restarts every two frames come back after 32, 34, 66, 68, 100,
+    // 132 or 134 ms, never after 33 or 72, and the parts of its songs are
+    // whole steps apart, cut short or with a gap when the CPU was early or
+    // late.  So everything written during one step takes effect together, here
+    // one step after the end of it, and the old sound plays up to there.  The
+    // synthesis filter runs all the time: the last 32 ms of a sound die away
+    // after its end, or under the start of the next one.  Volume and pan are
+    // taken over at every step.
+    // 0: a key-on restarts the voice at once, a key-off waits for the end of
+    // the AMM block (72 ms), the filter stands still when a sound has ended,
+    // and volume and pan change once per block.
+    parameter logic STEP_2MS = 1'b0
+) (
     input  wire          i_clk,
     input  wire          i_rst_n,
     input  wire          i_ce,
     input  wire          i_ready,
     input  wire          i_sample_tick,
+    input  wire          i_step_tick,      // with every 32nd sample tick
 
     input  wire [7:0]    i_voice_start,
     input  wire [7:0]    i_voice_stop,
@@ -68,6 +84,16 @@ module CV1k_ymz770c_decoder (
     logic end_pending [0:7];
     logic hist_initialized [0:7];
     logic last_block [0:7];
+    // STEP_2MS only: a start or stop from the step that just ended, a voice
+    // whose new sound has no step decoded yet (served first), one that only
+    // lets its filter run empty, and the samples left before the end is heard.
+    logic start_now [0:7];
+    logic stop_now [0:7];
+    logic first_step [0:7];
+    logic run_out [0:7];
+    logic [7:0] end_left [0:7];
+    logic [7:0] now_phrase [0:7];       // the sound, as the register stood then
+    logic hurry;
     context_t voice_context [0:7];
     logic [22:0] phrase_start [0:7];
     logic [2:0] atbl [0:7];
@@ -308,8 +334,9 @@ module CV1k_ymz770c_decoder (
     assign o_stream_read_id = {1'b0, dvoice};
     assign o_stream_level_id = {1'b0, dvoice};
     // D_START_META is entered from D_IDLE or from the tail of D_CLEAR_HISTORY.
-    assign o_meta_entry = (dstate == D_IDLE) ? {1'b0, i_phrase[8*scan_voice +: 8]}
-                                             : meta_entry;
+    assign o_meta_entry = (dstate != D_IDLE) ? meta_entry :
+                          STEP_2MS ? {1'b0, now_phrase[scan_voice]} :
+                                     {1'b0, i_phrase[8*scan_voice +: 8]};
 
     task automatic CV1k_get_bits(input logic [5:0] count,
                                   input decode_state_t next_state);
@@ -690,17 +717,21 @@ genvar sbg;
             // restore sequencer reads back to re-prime the stream
             ss_restartable[sv] = ss_resume_pending[sv] ||
                                  (voice_active[sv] && !end_pending[sv] &&
+                                  !run_out[sv] &&
                                   (voice_context[sv] != CTX_ENDED));
             ss_ending[sv] = voice_active[sv] &&
-                            (end_pending[sv] || (voice_context[sv] == CTX_ENDED));
+                            (end_pending[sv] ||
+                             (!STEP_2MS && voice_context[sv] == CTX_ENDED));
         end
     end
     always_comb begin
         o_ss_rdata = 32'd0;
         if (ss_voice_word) begin
             case (i_ss_addr[1:0])
-            2'd0: o_ss_rdata = {2'd0, ss_ending[ss_v], stop_pending[ss_v],
-                                start_pending[ss_v], ss_restartable[ss_v],
+            2'd0: o_ss_rdata = {2'd0, ss_ending[ss_v],
+                                stop_pending[ss_v] | stop_now[ss_v],
+                                start_pending[ss_v] | start_now[ss_v],
+                                ss_restartable[ss_v],
                                 frame_bit[ss_v][2:0], frame_bit[ss_v][25:3]};
             2'd1: o_ss_rdata = {5'd0, atbl[ss_v], 1'b0, phrase_start[ss_v]};
             2'd2: o_ss_rdata = {18'd0, last_frame_number[ss_v], 2'd0,
@@ -727,10 +758,57 @@ genvar sbg;
             pop_pcm[pv] = i_sample_tick && voice_active[pv] &&
                           playback_started[pv] && pcm_ready_q[pv];
             if (i_sample_tick && voice_active[pv] && playback_started[pv] &&
-                (pcm_used[pv] == 0) && !end_pending[pv])
+                (pcm_used[pv] == 0) && !end_pending[pv] &&
+                !(STEP_2MS && voice_context[pv] == CTX_ENDED))
                 underflow_inc = underflow_inc + 4'd1;
         end
     end
+
+    // STEP_2MS: a start or stop leaves a playing voice the rest of the step
+    // that is being heard.  What was decoded beyond it is dropped, and the
+    // filter goes back to that point: its 32 vectors in a ring hold the 16 it
+    // needs and the few to go back over.
+    wire scan_playing = voice_active[scan_voice] &&
+                        playback_started[scan_voice] &&
+                        (pcm_used[scan_voice] != 0);
+    wire [5:0] scan_keep = scan_playing ?
+                           6'd32 - {1'b0, pcm_rp[scan_voice][4:0]} : 6'd0;
+    wire [7:0] scan_drop = pcm_used[scan_voice] - {2'd0, scan_keep};
+
+    task automatic CV1k_cut_voice(input logic [2:0] n);
+        begin
+            if (scan_playing) begin
+                pcm_wp[n] <= pcm_rp[n] + {1'b0, scan_keep};
+                pcm_used[n] <= {2'd0, scan_keep} - {7'd0, pop_pcm[n]};
+                pcm_ready_q[n] <= (scan_keep != {5'd0, pop_pcm[n]});
+            end else begin
+                playback_started[n] <= 1'b0;
+                pcm_rp[n] <= 7'd0;
+                pcm_wp[n] <= 7'd0;
+                pcm_used[n] <= 8'd0;
+                pcm_ready_q[n] <= 1'b0;
+            end
+            history_pos[n] <= history_pos[n] + {2'd0, scan_drop[7:5], 5'd0};
+            end_pending[n] <= 1'b0;
+        end
+    endtask
+
+    // Follow a sound with 16 steps of nothing, as one short block without any
+    // band: D_BP_ZERO empties the band table for it.
+    task automatic CV1k_run_out(input logic [2:0] n);
+        begin
+            run_out[n] <= 1'b1;
+            first_step[n] <= 1'b0;
+            frame_number[n] <= 6'd0;
+            last_frame_number[n] <= 6'd16;
+            segment_group[n] <= 4'd0;
+            lower_step[n] <= 2'd0;
+            voice_context[n] <= CTX_TRIPLETS;
+            disable_pending[n] <= 1'b1;
+            parse_band <= 6'd0;
+            dstate <= D_BP_ZERO;
+        end
+    endtask
 
     always_comb begin
         pcm_we = 8'd0;
@@ -822,7 +900,14 @@ genvar pmg;
             o_underflows <= 32'd0;
             o_unsupported <= 1'b0;
             o_rate_32k <= 1'b0;
+            hurry <= 1'b0;
             for (v = 0; v < 8; v = v + 1) begin
+                start_now[v] <= 1'b0;
+                stop_now[v] <= 1'b0;
+                first_step[v] <= 1'b0;
+                run_out[v] <= 1'b0;
+                end_left[v] <= 8'd0;
+                now_phrase[v] <= 8'd0;
                 start_pending[v] <= 1'b0;
                 stop_pending[v] <= 1'b0;
                 disable_pending[v] <= 1'b0;
@@ -867,17 +952,41 @@ genvar pmg;
             end
             disable_scan <= disable_scan + 3'd1;
 
+            hurry <= start_now[0] | start_now[1] | start_now[2] | start_now[3] |
+                     start_now[4] | start_now[5] | start_now[6] | start_now[7] |
+                     first_step[0] | first_step[1] | first_step[2] | first_step[3] |
+                     first_step[4] | first_step[5] | first_step[6] | first_step[7];
+
             for (v = 0; v < 8; v = v + 1) begin
                 pcm_ready_q[v] <= (pcm_used[v] != 0);
+                if (STEP_2MS && i_step_tick) begin
+                    if (start_pending[v] || stop_pending[v]) begin
+                        start_now[v] <= start_pending[v];
+                        stop_now[v] <= !start_pending[v];
+                        now_phrase[v] <= i_phrase[8*v +: 8];
+                    end
+                    start_pending[v] <= 1'b0;
+                    stop_pending[v] <= 1'b0;
+                end
                 if (i_voice_start[v]) begin
                     start_pending[v] <= 1'b1;
                     stop_pending[v] <= 1'b0;
                     end_pending[v] <= 1'b0;
                 end
-                if (i_voice_stop[v] && voice_active[v])
+                if (i_voice_stop[v] && (STEP_2MS || voice_active[v]))
                     stop_pending[v] <= 1'b1;
+                if (STEP_2MS && i_voice_stop[v])
+                    start_pending[v] <= 1'b0;       // one of the same step
 
-                if (voice_active[v] && !playback_started[v] &&
+                if (STEP_2MS) begin
+                    // begin at a step, with a whole step in the FIFO; one that
+                    // is late waits for the next, so all stay on the grid
+                    if (i_step_tick && voice_active[v] && !playback_started[v] &&
+                        (pcm_used[v] >= 8'd32))
+                        playback_started[v] <= 1'b1;
+                    else if (i_sample_tick && playback_started[v] && !pcm_ready_q[v])
+                        playback_started[v] <= 1'b0;
+                end else if (voice_active[v] && !playback_started[v] &&
                     ((pcm_used[v] >= 8'd64) ||
                      (end_pending[v] && pcm_used[v] != 0)))
                     playback_started[v] <= 1'b1;
@@ -894,7 +1003,20 @@ genvar pmg;
                     end
                 end
 
-                if (end_pending[v] &&
+                if (STEP_2MS) begin
+                    if (end_pending[v]) begin
+                        if (end_left[v] == 0) begin
+                            end_pending[v] <= 1'b0;
+                            o_voice_done[v] <= 1'b1;
+                        end else if (pop_pcm[v])
+                            end_left[v] <= end_left[v] - 8'd1;
+                    end
+                    if (voice_active[v] && (voice_context[v] == CTX_ENDED) &&
+                        (pcm_used[v] == 0) && !end_pending[v]) begin
+                        voice_active[v] <= 1'b0;
+                        playback_started[v] <= 1'b0;
+                    end
+                end else if (end_pending[v] &&
                     ((pcm_used[v] == 0) || (pop_pcm[v] && pcm_used[v] == 1))) begin
                     end_pending[v] <= 1'b0;
                     voice_active[v] <= 1'b0;
@@ -904,7 +1026,7 @@ genvar pmg;
                     disable_pending[v] <= 1'b1;
                 end
 
-                if (!(i_voice_start[v])) begin
+                if (STEP_2MS || !(i_voice_start[v])) begin
                     case ({push_pcm && push_voice == v[2:0], pop_pcm[v]})
                     2'b10: pcm_used[v] <= pcm_used[v] + 8'd1;
                     2'b01: pcm_used[v] <= pcm_used[v] - 8'd1;
@@ -932,8 +1054,10 @@ genvar pmg;
                     voice_active[scan_voice] <= 1'b1;
                     playback_started[scan_voice] <= 1'b0;
                     end_pending[scan_voice] <= 1'b0;
-                    stop_pending[scan_voice] <= 1'b0;
-                    start_pending[scan_voice] <= 1'b0;
+                    if (!STEP_2MS) begin        // else they still count
+                        stop_pending[scan_voice] <= 1'b0;
+                        start_pending[scan_voice] <= 1'b0;
+                    end
                     pcm_rp[scan_voice] <= 7'd0;
                     pcm_wp[scan_voice] <= 7'd0;
                     pcm_used[scan_voice] <= 8'd0;
@@ -944,7 +1068,30 @@ genvar pmg;
                     clear_then_ss <= 1'b1;
                     dstate <= D_CLEAR_HISTORY;
                     scan_voice <= scan_voice + 3'd1;
-                end else if (start_pending[scan_voice]) begin
+                end else if (STEP_2MS && start_now[scan_voice] && !i_step_tick) begin
+                    dvoice <= scan_voice;
+                    start_now[scan_voice] <= 1'b0;
+                    voice_active[scan_voice] <= 1'b1;
+                    voice_context[scan_voice] <= CTX_HEADER;
+                    first_step[scan_voice] <= 1'b1;
+                    run_out[scan_voice] <= 1'b0;
+                    disable_pending[scan_voice] <= 1'b0;
+                    CV1k_cut_voice(scan_voice);
+                    meta_entry <= {1'b0, now_phrase[scan_voice]};
+                    clear_index <= 10'd0;
+                    clear_then_start <= 1'b1;
+                    dstate <= hist_initialized[scan_voice] ? D_START_META
+                                                           : D_CLEAR_HISTORY;
+                    scan_voice <= scan_voice + 3'd1;
+                end else if (STEP_2MS && stop_now[scan_voice] && !i_step_tick) begin
+                    dvoice <= scan_voice;
+                    stop_now[scan_voice] <= 1'b0;
+                    if (voice_active[scan_voice] && !run_out[scan_voice]) begin
+                        CV1k_cut_voice(scan_voice);
+                        CV1k_run_out(scan_voice);
+                    end
+                    scan_voice <= scan_voice + 3'd1;
+                end else if (!STEP_2MS && start_pending[scan_voice]) begin
                     dvoice <= scan_voice;
                     start_pending[scan_voice] <= 1'b0;
                     voice_active[scan_voice] <= 1'b1;
@@ -964,7 +1111,10 @@ genvar pmg;
                     else
                         dstate <= D_START_META;
                     scan_voice <= scan_voice + 3'd1;
-                end else if (voice_active[scan_voice] && !end_pending[scan_voice] &&
+                end else if (voice_active[scan_voice] &&
+                             (STEP_2MS ? ((voice_context[scan_voice] != CTX_ENDED) &&
+                                          (!hurry || first_step[scan_voice]))
+                                       : !end_pending[scan_voice]) &&
                              pcm_used[scan_voice] <= 8'(PCM_DEPTH-32)) begin
                     dvoice <= scan_voice;
                     case (voice_context[scan_voice])
@@ -1048,6 +1198,8 @@ genvar pmg;
                 end else begin
                     o_unsupported <= 1'b1;
                     end_pending[dvoice] <= 1'b1;
+                    end_left[dvoice] <= pcm_used[dvoice] - {7'd0, pop_pcm[dvoice]};
+                    first_step[dvoice] <= 1'b0;
                     voice_context[dvoice] <= CTX_ENDED;
                     dstate <= D_YIELD;
                 end
@@ -1067,6 +1219,8 @@ genvar pmg;
                 if (stereo_mode != 2'd3) begin
                     o_unsupported <= 1'b1;
                     end_pending[dvoice] <= 1'b1;
+                    end_left[dvoice] <= pcm_used[dvoice] - {7'd0, pop_pcm[dvoice]};
+                    first_step[dvoice] <= 1'b0;
                     voice_context[dvoice] <= CTX_ENDED;
                     dstate <= D_YIELD;
                 end else if (ammsl) begin
@@ -1110,7 +1264,7 @@ genvar pmg;
                     parse_band <= parse_band + 6'd1;
                 end else begin
                     parse_band <= 6'd0;
-                    dstate <= D_SCFSI_NEXT;
+                    dstate <= run_out[dvoice] ? D_YIELD : D_SCFSI_NEXT;
                 end
             end
             D_SCFSI_NEXT: begin
@@ -1183,6 +1337,7 @@ genvar pmg;
                 end
                 applied_volume[dvoice] <= selected_volume;
                 applied_pan[dvoice] <= selected_pan;
+                first_step[dvoice] <= 1'b0;
                 frame_number[dvoice] <= 6'd0;
                 segment_group[dvoice] <= 4'd0;
                 lower_step[dvoice] <= 2'd0;
@@ -1197,11 +1352,15 @@ genvar pmg;
                         bb_q <= 64'd0;
                         bc_q <= 7'd0;
                         voice_context[dvoice] <= CTX_HEADER;
+                        dstate <= D_YIELD;
                     end else begin
                         end_pending[dvoice] <= 1'b1;
+                        end_left[dvoice] <= pcm_used[dvoice] -
+                                            {7'd0, pop_pcm[dvoice]};
                         voice_context[dvoice] <= CTX_ENDED;
+                        dstate <= D_YIELD;
+                        if (STEP_2MS) CV1k_run_out(dvoice);
                     end
-                    dstate <= D_YIELD;
                 end else begin
                     trip_band <= 6'd0;
                     trip_raw_index <= 2'd0;
@@ -1282,7 +1441,13 @@ genvar pmg;
                 end
             end
 
-            D_IDCT: dstate <= D_IDCT_MAC;
+            D_IDCT: begin
+                if (STEP_2MS && dct_i == 0 && dct_j == 0) begin
+                    applied_volume[dvoice] <= selected_volume;
+                    applied_pan[dvoice] <= selected_pan;
+                end
+                dstate <= D_IDCT_MAC;
+            end
             D_IDCT_MAC: begin
                 if (dct_j == 0)
                     accum_q <= mac_sum;
@@ -1368,7 +1533,7 @@ genvar pmg;
             end
             D_HISTORY_ADVANCE: begin
                 frame_number[dvoice] <= frame_number[dvoice] + 6'd1;
-                if (history_pos[dvoice] == 0) begin
+                if (!STEP_2MS && history_pos[dvoice] == 0) begin
                     copy_index <= 9'd0;
                     dstate <= D_HISTORY_COPY;
                 end else begin
@@ -1379,8 +1544,11 @@ genvar pmg;
                 if ((frame_number[dvoice] + 6'd1 == last_frame_number[dvoice]) ||
                     (frame_number[dvoice] == 6'd35)) begin
                     last_block[dvoice] <= (frame_number[dvoice] + 6'd1 < 6'd36);
-                    if (stop_pending[dvoice] || frame_number[dvoice] + 6'd1 < 6'd36) begin
-                        if (i_loop[dvoice] && !stop_pending[dvoice]) begin
+                    if (run_out[dvoice]) begin
+                        voice_context[dvoice] <= CTX_ENDED;
+                    end else if ((!STEP_2MS && stop_pending[dvoice]) ||
+                                 frame_number[dvoice] + 6'd1 < 6'd36) begin
+                        if (i_loop[dvoice] && (STEP_2MS || !stop_pending[dvoice])) begin
                             o_stream_set <= 1'b1;
                             o_stream_set_id <= {1'b0, dvoice};
                             o_stream_set_addr <= phrase_start[dvoice];
@@ -1391,7 +1559,10 @@ genvar pmg;
                             voice_context[dvoice] <= CTX_HEADER;
                         end else begin
                             end_pending[dvoice] <= 1'b1;
+                            end_left[dvoice] <= pcm_used[dvoice] -
+                                                {7'd0, pop_pcm[dvoice]};
                             voice_context[dvoice] <= CTX_ENDED;
+                            if (STEP_2MS) CV1k_run_out(dvoice);
                         end
                     end else begin
                         voice_context[dvoice] <= CTX_HEADER;
@@ -1487,6 +1658,11 @@ genvar pmg;
                     voice_active[ss_v] <= i_ss_wdata[29];
                     voice_context[ss_v] <= i_ss_wdata[29] ? CTX_ENDED
                                                           : CTX_HEADER;
+                    start_now[ss_v] <= 1'b0;
+                    stop_now[ss_v] <= 1'b0;
+                    first_step[ss_v] <= 1'b0;
+                    run_out[ss_v] <= 1'b0;
+                    end_left[ss_v] <= 8'd0;
                     playback_started[ss_v] <= 1'b0;
                     hist_initialized[ss_v] <= 1'b0;
                     last_block[ss_v] <= 1'b0;
@@ -1527,7 +1703,7 @@ genvar pmg;
                    bp_rd);
         if (i_rst_n && rs_issue) begin
             for (int la = 0; la < MAC_LANES; la = la + 1) begin
-                if (rs_valid[la] && (rs_hist_index[la] < 10'd16 ||
+                if (!STEP_2MS && rs_valid[la] && (rs_hist_index[la] < 10'd16 ||
                                      rs_hist_index[la] > 10'd1008))
                     $fatal(2, "[CV1k_ymz770c_decoder] history index %0d",
                            rs_hist_index[la]);

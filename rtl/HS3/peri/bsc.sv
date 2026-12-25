@@ -88,7 +88,10 @@
 */
 
 module bsc #(
-    parameter       BIG_ENDIAN = 1'b1   //BCR1.ENDIAN reads !BIG_ENDIAN (= MD5 pin, p.236)
+    parameter       BIG_ENDIAN = 1'b1,  //BCR1.ENDIAN reads !BIG_ENDIAN (= MD5 pin, p.236)
+    //CV1000 board timing (0 = the plain core): BREQ is sampled and BACK moves where CKIO
+    //falls, as in fig 23.14, without the synchroniser: the requester must run on i_CLK
+    parameter       BREQ_FALL  = 1'b0
 ) (
     /* CLOCK AND RESET */
     input   wire            i_POR_n,    //registers + SDRAM engine + refresh (survives manual reset)
@@ -152,6 +155,7 @@ module bsc #(
 
     /* IRQOUT contribution (p.321): refresh request pending, cycle not run */
     output  wire            o_REF_PEND,
+    output  logic           o_BUS_AWAY,     //another bus master or a refresh has the pins (flop, for cpu_gov.sv)
 
     /* TRANSACTION PORT (spec: docs/HS3_Transaction_Port_Guide.md) - the
        complete transaction view of the external bus, in parallel with the
@@ -1223,7 +1227,7 @@ end end
 (* keep *) wire mon_ebusy    = (est != E_IDLE) && (est != E_SLF);
 (* keep *) wire mon_etailf   = (est == E_RD_TPC) ||
                                (((est == E_WR_TRWL) || (est == E_WR_TPC)) && eng_wtail_z);
-(* keep *) wire mon_blk      = (brq || bus_rel) && !(fe_lock_hold || e_lock_hold);
+(* keep *) wire mon_blk      = (brq || bus_rel || rel_tail) && !(fe_lock_hold || e_lock_hold);
 (* keep *) wire mon_wrp_est  = e_write && (est == E_BA_DISP || est == E_PRE_WAIT ||
                                            est == E_ACTV    || est == E_RCD ||
                                            est == E_WR);
@@ -1628,8 +1632,14 @@ wire            eng_up     = dsp_addr[25] && !amx_nou_nx;
 //the Micron model - meets precharged banks). While requested or granted, no
 //new external cycle is accepted; refresh requests stay latched and run on
 //regain. Register/local accesses keep working - only the pins are released.
+//BREQ_FALL: a high BREQ ends the grant at the CKIO fall that samples it, the pins come back
+//with the next rise, and the first command follows one CKIO later (rel_tail). On a CV1000
+//board BACK stays low for 21.0 CKIO per fetch of the graphics chip; with the synchroniser
+//it is 23. How soon the real chip answers on an idle bus is not known: here BACK falls at
+//the second CKIO fall after BREQ (a board capture allows the sixth at most).
 logic           breq_z, breq_zz;    //2FF sync of the async pin
-logic           bus_rel;
+logic           breq_f;             //BREQ at the last CKIO fall (BREQ_FALL)
+logic           bus_rel, rel_tail;
 always_ff @(posedge i_CLK or negedge i_POR_n) begin
     if(!i_POR_n) begin
         breq_z  <= 1'b0;
@@ -1640,13 +1650,24 @@ always_ff @(posedge i_CLK or negedge i_POR_n) begin
         breq_zz <= breq_z;
     end end
 end
-wire            brq      = breq_zz;
-assign          bus_held = brq | bus_rel;
+always_ff @(posedge i_CLK or negedge i_POR_n) begin
+    if(!i_POR_n) begin
+        breq_f   <= 1'b0;
+        rel_tail <= 1'b0;
+    end
+    else begin
+        if(i_BUS_NCEN) breq_f   <= BREQ_FALL && !i_BREQ_n;
+        if(i_BUS_PCEN) rel_tail <= BREQ_FALL && bus_rel;
+    end
+end
+wire            brq      = BREQ_FALL ? breq_f : breq_zz;
+assign          bus_held = brq | bus_rel | rel_tail;
 
 always_ff @(posedge i_CLK or negedge i_POR_n) begin
     if(!i_POR_n) bus_rel <= 1'b0;
-    else begin if(i_BUS_PCEN) begin
-        if(!brq)                                       bus_rel <= 1'b0;
+    else begin if(BREQ_FALL ? i_BUS_NCEN : i_BUS_PCEN) begin
+        if(BREQ_FALL ? i_BREQ_n : !brq)                bus_rel <= 1'b0;
+        else if(BREQ_FALL && !brq)                     bus_rel <= bus_rel; //sampled only now: accepts stop first
         else if((est == E_IDLE || est == E_SLF) &&
                 !ord_busy && !eng_go && ba_v == 4'd0 &&
                 !e_lock_hold && !fe_lock_hold)         bus_rel <= 1'b1;  //never split a TAS pair (p.320)
@@ -1654,6 +1675,12 @@ always_ff @(posedge i_CLK or negedge i_POR_n) begin
 end
 
 assign  o_BACK_n = ~bus_rel;
+
+always_ff @(posedge i_CLK or negedge i_POR_n) begin
+    if(!i_POR_n)       o_BUS_AWAY <= 1'b0;
+    else if(i_CEN)     o_BUS_AWAY <= bus_rel || rel_tail || est == E_REF_PALL || est == E_REF_WAIT ||
+                                     est == E_REF_CMD || est == E_REF_LOCK;
+end
 assign  o_BUS_OE = ~bus_rel;
 
 //refresh arbitration: a pending request completes, then refresh wins over a

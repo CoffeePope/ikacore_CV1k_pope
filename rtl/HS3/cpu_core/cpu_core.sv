@@ -9,7 +9,16 @@
 
 module cpu_core #(
     parameter [31:0] RESET_PC   = 32'hA000_0000,
-    parameter        BIG_ENDIAN = 1'b1
+    parameter        BIG_ENDIAN = 1'b1,
+    parameter [3:0]  NC_LAT     = 4'd0,     //board timing of non-cacheable accesses, see cache.sv
+    parameter        NC_LAT_ALL = 1'b0,
+    parameter [3:0]  NC_LAT_I   = NC_LAT,
+    parameter        FETCH_HIT  = 1'b0,
+    parameter        DATA_HIT   = 1'b0,
+    parameter        ST_ACK     = 1'b0,     //see cache.sv and int_pipe.sv
+    parameter        PR_FWD     = 1'b0,     //see int_pipe.sv
+    parameter        MUL_EARLY  = 1'b0,
+    parameter        GOV        = 1'b0      //1: no faster than the real chip on its board, see cpu_gov.sv
 ) (
     /* CLOCK AND RESET */
     input   wire            i_POR_n,
@@ -27,6 +36,8 @@ module cpu_core #(
     output  wire            o_MON_BST,
     input   wire            i_MON_A2SDR,    //BSC DRAMTP decode (quasi-static)
     input   wire            i_MON_A3SDR,
+    input   wire            i_CKIO_RISE,    //a bus cycle starts with this clock (GOV)
+    input   wire            i_BUS_AWAY,     //refresh, DMAC or another bus master has the bus (GOV)
 
     /* ALREADY-PRIORITIZED EXTERNAL INTERRUPTS */
     // External INTC supplies source code and priority; see section 6, pp.117-148.
@@ -147,9 +158,14 @@ logic   [31:0]  expevt;
 logic   [31:0]  intevt;
 logic   [31:0]  tea;
 logic           pipe_d_pref;        //PREF sideband: pipeline -> cache data port
+wire            pipe_d_same;        //the data request had its address on the L bus a clock ago
 logic           pipe_i_squash;      //wrong-path fetch sideband: pipeline -> cache (abort fill)
 
 LBus            LBUS_PIPE();       //unified IF+MA L bus: int_pipe (master) <-> u_cache (slave), direct
+
+wire            miss_vld, miss_data, miss_wb;   //cache -> pipeline: this one went to memory (GOV)
+int_pipe_pkg::gov_tap_t gov_tap;                //pipeline -> timing twin
+wire            gov_hold;                       //timing twin -> pipeline
 
 assign  core_rst_n = i_RST_n & i_POR_n;
 
@@ -218,7 +234,10 @@ wire            lmmio_exc_we;       //cache accepted an exc-register write this 
 
 int_pipe #(
     .RESET_PC               (RESET_PC                               ),
-    .BIG_ENDIAN             (BIG_ENDIAN                             )
+    .BIG_ENDIAN             (BIG_ENDIAN                             ),
+    .PR_FWD                 (PR_FWD                                 ),
+    .ST_ACK                 (ST_ACK                                 ),
+    .MUL_EARLY              (MUL_EARLY                              )
 ) u_int_pipe (
     .i_RST_n                (core_rst_n                             ),
     .i_CLK                  (i_CLK                                  ),
@@ -235,7 +254,14 @@ int_pipe #(
 
     .L_BUS                  (LBUS_PIPE                             ),
     .o_D_PREF               (pipe_d_pref                            ),
+    .o_D_SAME               (pipe_d_same                            ),
     .o_I_SQUASH             (pipe_i_squash                          ),
+
+    .i_MISS_VLD             (miss_vld                               ),
+    .i_MISS_DATA            (miss_data                              ),
+    .i_MISS_WB              (miss_wb                                ),
+    .o_GOV_TAP              (gov_tap                                ),
+    .i_GOV_HOLD             (gov_hold                               ),
 
     .o_EXC_VALID            (pipe_exc_valid                         ),
     .o_EXC_CAUSE            (pipe_exc_cause                         ),
@@ -276,6 +302,45 @@ int_pipe #(
 
 
 ///////////////////////////////////////////////////////////
+//////  Timing Twin
+////
+
+generate if(GOV) begin : g_gov
+    cpu_gov u_gov (
+        .i_RST_n            (core_rst_n                             ),
+        .i_CLK              (i_CLK                                  ),
+        .i_CEN              (i_CEN                                  ),
+        .i_CKIO_RISE        (i_CKIO_RISE                            ),
+        .i_BUS_AWAY         (i_BUS_AWAY                             ),
+
+        .i_VLD              (gov_tap.valid                          ),
+        .i_INST             (gov_tap.inst                           ),
+        .i_ODD              (gov_tap.odd                            ),
+        .i_P2               (gov_tap.p2                             ),
+        .i_BT_TAKEN         (gov_tap.bt_taken                       ),
+        .i_SLOT_TAKEN       (gov_tap.slot_taken                     ),
+        .i_PC_LINE          (gov_tap.line                           ),
+        .i_F_MISS           (gov_tap.f_miss[0]                      ),
+        .i_F_WB             (gov_tap.f_miss[1]                      ),
+        .i_D_LOAD           (gov_tap.d.load                         ),
+        .i_D_STORE          (gov_tap.d.store                        ),
+        .i_D_PAST           (gov_tap.d.past                         ),
+        .i_D_RAM            (gov_tap.d.ram                          ),
+        .i_D_MISS           (gov_tap.d.miss                         ),
+        .i_D_WB             (gov_tap.d.wb                           ),
+        .i_D_LINE           (gov_tap.d.line                         ),
+        .i_D_WAIT           (gov_tap.d.clocks                       ),
+
+        .o_HOLD             (gov_hold                               )
+    );
+end
+else begin : g_nogov
+    assign gov_hold = 1'b0;
+end endgenerate
+
+
+
+///////////////////////////////////////////////////////////
 //////  Cache Controller
 ////
 
@@ -284,7 +349,13 @@ int_pipe #(
 */
 
 cache #(
-    .BIG_ENDIAN             (BIG_ENDIAN                             )
+    .BIG_ENDIAN             (BIG_ENDIAN                             ),
+    .NC_LAT                 (NC_LAT                                 ),
+    .NC_LAT_ALL             (NC_LAT_ALL                             ),
+    .NC_LAT_I               (NC_LAT_I                               ),
+    .FETCH_HIT              (FETCH_HIT                              ),
+    .DATA_HIT               (DATA_HIT                               ),
+    .ST_ACK                 (ST_ACK                                 )
 ) u_cache (
     .i_RST_n                (i_POR_n & i_RST_n                      ),
     .i_CLK                  (i_CLK                                  ),
@@ -293,6 +364,7 @@ cache #(
     .PIPE_L_BUS             (LBUS_PIPE                             ),
     .i_I_SQUASH             (pipe_i_squash                          ),
     .i_PIPE_D_PREF          (pipe_d_pref                            ),
+    .i_D_SAME               (pipe_d_same                            ),
 
     .I_BUS                  (I_BUS                                  ),
     .o_MON_VLD              (o_MON_VLD                              ),
@@ -314,7 +386,11 @@ cache #(
     .i_LMMIO_EXC_HIT        (lmmio_exc_hit                          ),
     .i_LMMIO_EXC_HIT_LIVE   (lmmio_exc_hit_live                     ),
     .i_LMMIO_EXC_RDATA      (lmmio_exc_rdata                        ),
-    .o_LMMIO_EXC_WE         (lmmio_exc_we                           )
+    .o_LMMIO_EXC_WE         (lmmio_exc_we                           ),
+
+    .o_MISS_VLD             (miss_vld                               ),
+    .o_MISS_DATA            (miss_data                              ),
+    .o_MISS_WB              (miss_wb                                )
 );
 
 

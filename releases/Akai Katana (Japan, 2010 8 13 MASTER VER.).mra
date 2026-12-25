@@ -1,0 +1,34 @@
+<!--
+  ikacore_CV1k_pope MRA - Akai Katana (Japan, 2010/ 8/13 MASTER VER.)
+  Same layout as the other game files here: u2 (NAND) and u23/u24 (sound)
+  go straight to DDR3 through address=, and u4 (program) is sent last,
+  because its download releases the CPU.  u4: a 4 MB flash, sent once.
+-->
+<misterromdescription>
+    <about author="ika-musume" source="https://github.com/CoffeePope/ikacore_CV1k_pope"/>
+    <name>Akai Katana (Japan, 2010/ 8/13 MASTER VER.)</name>
+    <setname>akatana</setname>
+    <year>2010</year>
+    <manufacturer>Cave</manufacturer>
+    <category>Shooter</category>
+    <rbf>ikacore_CV1k_pope</rbf>
+
+    <rom index="1" address="0x34400000" zip="akatana.zip" md5="none">
+        <part name="u2" crc="89a2e1a5"/>
+    </rom>
+
+    <rom index="2" address="0x3C800000" zip="akatana.zip" md5="none">
+        <part name="u23" crc="34a67e24"/>
+        <part repeat="0x400000">00</part>
+        <part name="u24" crc="10760fed"/>
+        <part repeat="0x400000">00</part>
+    </rom>
+
+    <nvram index="3" size="135680"/>
+
+    <rom index="0" zip="akatana.zip" md5="none">
+        <part name="u4" crc="613fd380"/>
+    </rom>
+
+    <buttons names="B1,B2,B3,B4,Start,Coin,Test,Service,Save State" default="A,B,X,Y,Start,R,L,Select"/>
+</misterromdescription>

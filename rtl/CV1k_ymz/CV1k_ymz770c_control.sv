@@ -4,12 +4,20 @@
 // Register and eight-way sequencer model following the pinned MAME YMZ770C
 // implementation.  Simple Access and undocumented trigger behavior are not
 // used by CV1k and are deliberately absent.
-module CV1k_ymz770c_control (
+module CV1k_ymz770c_control #(
+    // 1: a sequence does everything up to its next wait at once, and waits
+    // count steps of 32 samples (2 ms), which is how the songs in the sample
+    // ROMs are written: they switch a sound off after exactly its length, and
+    // on again at the same moment, or some whole steps later.
+    // 0: one command per sample, as MAME does.
+    parameter logic STEP_2MS = 1'b0
+) (
     input  wire         i_clk,
     input  wire         i_rst_n,
     input  wire         i_ce,
     input  wire         i_ready,
     input  wire         i_sample_tick,
+    input  wire         i_step_tick,        // with every 32nd sample tick
 
     input  wire         i_host_valid,
     output wire         o_host_ready,
@@ -242,7 +250,11 @@ module CV1k_ymz770c_control (
             for (i = 0; i < 8; i = i + 1) begin
                 if (i_voice_done[i])
                     o_playing[i] <= 1'b0;
-                if (i_sample_tick && seq_playing[i]) begin
+                if (STEP_2MS) begin
+                    if (i_step_tick)
+                        seq_delay[i] <= (seq_delay[i] < 21'd32) ? 21'd0 :
+                                        seq_delay[i] - 21'd32;
+                end else if (i_sample_tick && seq_playing[i]) begin
                     if (seq_delay[i] != 0)
                         seq_delay[i] <= seq_delay[i] - 21'd1;
                     else
@@ -263,7 +275,9 @@ module CV1k_ymz770c_control (
                     seq_start_due[sq_scan] <= 1'b0;
                     sq_active <= sq_scan;
                     sq_state <= SQ_META;
-                end else if (seq_due[sq_scan] && seq_playing[sq_scan]) begin
+                end else if (seq_playing[sq_scan] &&
+                             (STEP_2MS ? (seq_delay[sq_scan] == 21'd0)
+                                       : seq_due[sq_scan])) begin
                     seq_due[sq_scan] <= 1'b0;
                     sq_active <= sq_scan;
                     sq_state <= SQ_READ_REG;
@@ -280,6 +294,7 @@ module CV1k_ymz770c_control (
                 o_seq_stream_set_addr <= {i_meta_data[14:8],
                                            i_meta_data[23:16],
                                            i_meta_data[31:24]};
+                if (STEP_2MS) seq_delay[sq_active] <= 21'd0;
                 sq_state <= SQ_IDLE;
             end
             SQ_READ_REG: begin

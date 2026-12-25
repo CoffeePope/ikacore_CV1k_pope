@@ -1,5 +1,5 @@
 <!--
-  ikacore_CV1k MRA - DoDonPachi Dai-Fukkatsu Black Label
+  ikacore_CV1k_pope MRA - DoDonPachi Dai-Fukkatsu Black Label
   (Japan, 2010/1/18 BLACK LABEL).  Built from the ddpsdoj MRA, 2026-09-03.
 
   DELIVERY: the NAND and YMZ images do not stream over the ioctl/SPI
@@ -27,13 +27,13 @@
                                           dumps, which ship u4 twice)
 -->
 <misterromdescription>
-    <about author="ika-musume" source="https://github.com/ika-musume/ikacore_CV1k"/>
+    <about author="ika-musume" source="https://github.com/CoffeePope/ikacore_CV1k_pope"/>
     <name>DoDonPachi Dai-Fukkatsu Black Label (Japan, 2010/1/18 BLACK LABEL)</name>
     <setname>dfkbl</setname>
     <year>2010</year>
     <manufacturer>Cave</manufacturer>
     <category>Shooter</category>
-    <rbf>ikacore_CV1k</rbf>
+    <rbf>ikacore_CV1k_pope</rbf>
 
     <rom index="1" address="0x34400000" zip="dfkbl.zip" md5="none">
         <part name="u2"  crc="29f9d73a"/>

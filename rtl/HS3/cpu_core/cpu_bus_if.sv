@@ -64,6 +64,10 @@ logic   [15:0]  rsp_inst;       //fetched opcode, addr[1]-picked half (fetch res
    rsp_pair qualifies the sibling: even fetch AND fault-free. Fetch responses only. */
 logic   [15:0]  rsp_inst_sib;   //sibling opcode (the fetched longword's other half)
 logic           rsp_pair;       //rsp_inst_sib is usable this response
+/* The fetch side has its own handshake. cache.sv keeps it to one answer per clock, data
+   first, unless FETCH_HIT is set. */
+logic           rsp_ivalid;     //fetch response presented this cycle
+logic           rsp_iready;     //master accepts it
 /* DUAL-ALIGNER feed: rsp_rdata above is the 2:1-muxed word (raw-word consumers keep it);
    the pipe's load aligner instead takes BOTH sources and re-applies the hit select AFTER
    alignment, so the late cache word (and the late hit select) cross the aligner-depth
@@ -74,15 +78,15 @@ logic           rsp_hit_d;      //post-alignment select (1 = live hit word)
 
 modport master (
     output req_valid, req_addr, req_addr_idx, req_fetch, req_write, req_size, req_lock,
-           req_wdata, req_wstrb, rsp_ready,
-    input  req_ready, rsp_valid, rsp_fetch, rsp_dfault, rsp_ifault, rsp_rdata, rsp_inst,
+           req_wdata, req_wstrb, rsp_ready, rsp_iready,
+    input  req_ready, rsp_ivalid, rsp_valid, rsp_fetch, rsp_dfault, rsp_ifault, rsp_rdata, rsp_inst,
            rsp_inst_sib, rsp_pair, rsp_rdata_hit, rsp_rdata_miss, rsp_hit_d
 );
 
 modport slave (
     input  req_valid, req_addr, req_addr_idx, req_fetch, req_write, req_size, req_lock,
-           req_wdata, req_wstrb, rsp_ready,
-    output req_ready, rsp_valid, rsp_fetch, rsp_dfault, rsp_ifault, rsp_rdata, rsp_inst,
+           req_wdata, req_wstrb, rsp_ready, rsp_iready,
+    output req_ready, rsp_ivalid, rsp_valid, rsp_fetch, rsp_dfault, rsp_ifault, rsp_rdata, rsp_inst,
            rsp_inst_sib, rsp_pair, rsp_rdata_hit, rsp_rdata_miss, rsp_hit_d
 );
 

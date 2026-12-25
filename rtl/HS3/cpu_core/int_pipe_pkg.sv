@@ -205,6 +205,8 @@ typedef struct packed {
     logic           reads_sr;    //STC SR,Rn / STC.L SR,@-Rn (id_reads_sr)
     logic           uses_mac;    //reads or writes MACH/MACL (id_uses_mac_state)
     logic           reads_cmisc; //reads GBR/VBR/SSR/SPC/PR (id_reads_ctrl_misc)
+    logic           reads_pr;    //RTS, STS PR or STS.L PR (int_pipe PR_FWD)
+    logic           sets_t;      //register operation that updates SR.T
     //Fetch-time ADDRESSING-MODE classification (pure opcode functions, sim-asserted
     //against id_decode.addr_op in int_pipe.sv): the last live ifid.inst decodes on the
     //ID operand-select cone (fit4 ifid.inst -> sel_b -> idex.src_b legs).
@@ -219,6 +221,35 @@ typedef struct packed {
     logic           bctl;        //RTS/RTE: base = PR / SPC (control-register target)
 } pd_route_t;
 
+//What the timing twin (cpu_gov.sv) has to know about a data access
+typedef struct packed {
+    logic           load;        //reads memory
+    logic           store;
+    logic           past;        //past the cache
+    logic           ram;         //  in the SDRAM area
+    logic           miss;
+    logic           wb;          //the miss threw out a modified line
+    logic   [11:0]  line;        //cache line (hash of the address)
+    logic   [7:0]   clocks;      //time spent in MA
+} gov_data_t;
+
+//The same for an instruction that has left MA
+typedef struct packed {
+    logic           valid;
+    logic   [15:0]  inst;
+    logic           odd;         //PC[1]
+    logic           p2;          //fetched past the cache
+    logic           bt_taken;    //a taken BT or BF
+    logic           slot_taken;  //the delay slot of a taken branch
+    logic   [11:0]  line;        //cache line (hash of the PC)
+    logic   [1:0]   f_miss;
+    gov_data_t      d;
+} gov_tap_t;
+
+function automatic logic [11:0] gov_line(input logic [31:0] a);
+    gov_line = a[15:4] ^ a[27:16];
+endfunction
+
 //IF/ID means the register between instruction-fetch and instruction-decode stages.
 typedef struct packed {
     logic           valid;       //packet contains a live instruction
@@ -226,6 +257,7 @@ typedef struct packed {
     logic   [15:0]  inst;        //fixed-width SH instruction
     logic           fetch_fault; //instruction-port fault follows its PC
     logic           delay_slot;  //instruction belongs to a delayed branch
+    logic   [1:0]   f_miss;      //fetched from memory: {a modified line had to leave, miss}; for cpu_gov.sv
     pd_route_t      pd;          //predecoded (bank-free) source routing, latched at fetch
 } ifid_t;
 
@@ -240,6 +272,7 @@ typedef struct packed {
     logic   [31:0]  pc;
     logic   [15:0]  inst;
     logic           delay_slot;
+    logic   [1:0]   f_miss;
     logic           pair_taken;  //slot of a TAKEN delayed branch; set at issue, the
                                  //edge its branch resolves in EX (see arch_next_pc)
 
@@ -312,6 +345,7 @@ typedef struct packed {
     logic   [31:0]  pc;
     logic   [15:0]  inst;
     logic           delay_slot;
+    logic   [1:0]   f_miss;
     logic           dbr;         //instruction IS a delayed branch (its slot must follow
                                  //before an interrupt is accepted; see 4.5.3 pp.98-100)
     logic           nd_taken;    //non-delayed TAKEN branch (BT/BF): its commit-time
@@ -378,6 +412,8 @@ typedef struct packed {
     logic   [31:0]  pc;
     logic   [15:0]  inst;
     logic           delay_slot;
+    logic   [1:0]   f_miss;
+    gov_data_t      gov;         //its data access, for cpu_gov.sv
     logic           dbr;         //delayed branch (interrupt-defer marker, see exma_t)
     logic           nd_taken;    //non-delayed taken branch (see exma_t)
     logic           pair_taken;  //slot of a TAKEN delayed branch (see exma_t)
@@ -619,6 +655,17 @@ function automatic pd_route_t pd_route(input logic [15:0] inst);
         //the STC (0..2) / STC.L (4..3) supersets, STS PR (0n2A), STS.L PR (4n22), RTS,
         //and RTE (002B): its EX branch target is i_SPC and its restore reads SSR, so it
         //must stall behind an uncommitted LDC Rm,SPC/SSR (the handler-epilogue idiom).
+        //sets_t: CLRT, SETT, DIV0U; DIV0S, TST, CMP/STR; CMP/xx, DIV1, SUBC, SUBV, ADDC, ADDV (3nm{0,2,3,4,6,7,A,B,E,F});
+        //the one-bit shifts and rotates, DT, CMP/PZ, CMP/PL (4n{00,01,04,05,10,11,15,20,21,24,25}); NEGC;
+        //CMP/EQ #imm; TST #imm. The memory forms (TST.B, TAS.B) are not included: their T comes from the MA stage.
+        pd_route.sets_t = (inst == 16'h0008) || (inst == 16'h0018) || (inst == 16'h0019) ||
+                          (hi == 4'h2 && (lo == 4'h7 || lo == 4'h8 || lo == 4'hC)) ||
+                          (hi == 4'h3 && (lo[1] || lo == 4'h0 || lo == 4'h4)) ||
+                          (hi == 4'h4 && !inst[3] && !inst[1] && !(inst[7:6] != 2'b00) &&
+                           (inst[5:4] == 2'b01 ? (inst[2:0] == 3'd0 || inst[2:0] == 3'd1 || inst[2:0] == 3'd5)
+                                               : (inst[5:4] != 2'b11))) ||
+                          (hi == 4'h6 && lo == 4'hA) || (inst[15:8] == 8'h88) || (inst[15:8] == 8'hC8);
+        pd_route.reads_pr  = (hi == 4'h0 && inst[7:0] == 8'h2A) || (hi == 4'h4 && inst[7:0] == 8'h22) || (inst == 16'h000B);
         pd_route.reads_cmisc = (hi == 4'hC && (nn == 4'h0 || nn == 4'h1 || nn == 4'h2 ||
                                                nn == 4'h4 || nn == 4'h5 || nn == 4'h6 ||
                                                nn == 4'hC || nn == 4'hD || nn == 4'hE ||

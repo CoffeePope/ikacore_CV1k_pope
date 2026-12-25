@@ -68,6 +68,28 @@
 //============================================================================
 module ikacore_CV1k #(
     parameter ROM_FILE = "roms/ibara_patched/ibara_u4_4M.hex",  // vendor arm only
+    // The CPU keeps the pace of a real board: CPU_GOV holds it to what the SH7709S would have done by now
+    // (HS3's cpu_gov.sv).  For that its own pipeline and cache have to be a little faster than the real ones,
+    // which FETCH_HIT to MUL_EARLY see to.  What cpu_gov.sv leaves to the bus itself, the other accesses past
+    // the cache, takes the time NC_* and BREQ_FALL give it.  All off (0) is the plain core.
+    parameter        CPU_GOV      = 1'b1,
+    parameter        CPU_FETCH_HIT = 1'b1,      // the cache serves fetches while it does data work,
+    parameter        CPU_DATA_HIT = 1'b1,       //   and data hits while it loads another data line
+    parameter        CPU_ST_ACK   = 1'b1,       // a store waits for the cache as a load does
+    parameter        CPU_PR_FWD   = 1'b1,       // PR is read from the pipeline
+    parameter        CPU_MUL_EARLY = 1'b1,      // a multiply runs on beside the instructions behind it
+    parameter [3:0]  CPU_NC_LAT   = 4'd8,       // past the cache: clocks before a read's bus request,
+    parameter [3:0]  CPU_NC_LAT_I = 4'd10,      //   before an instruction fetch's,
+    parameter        CPU_NC_LAT_ALL = 1'b1,     //   and before the graphics chip, flash and sound
+    parameter        CPU_BREQ_FALL = 1'b1,      // bus handover where CKIO falls
+    // the RAM module's extra refresh waits for a pause of the CPU, see CV1k_sdram.sv
+    parameter [5:0]  HOLD_QUIET   = 6'd48,
+    // shortest page read of the graphics flash, in i_CLK clocks, see CV1k_nand.sv
+    parameter [11:0] NAND_T_R     = 12'd2560,
+    // the settings chip answers Busy while it stores a word or its clock carries, see CV1k_rtc9701.sv
+    parameter        RTC_BUSY     = 1'b1,
+    // sound chip: voices and sequences work in steps of 2 ms, see CV1k_ymz770c_decoder.sv
+    parameter        SND_STEP_2MS = 1'b1,
     // SD write hold thresholds, in i_EMU_CLK102M cycles (see CV1k_stateagent):
     // 100 ms quiet = Main is writing, 1.5 s to give up waiting for the write
     // to start, 20 s backstop on the write itself.  Parameters so a bench can
@@ -773,7 +795,17 @@ CV1k_sscopy #(
 //==================================================================
 HS3 #(
     .RESET_PC   (32'hA000_0000),
-    .BIG_ENDIAN (1'b1)
+    .BIG_ENDIAN (1'b1),
+    .NC_LAT     (CPU_NC_LAT),
+    .NC_LAT_ALL (CPU_NC_LAT_ALL),
+    .NC_LAT_I   (CPU_NC_LAT_I),
+    .FETCH_HIT  (CPU_FETCH_HIT),
+    .DATA_HIT   (CPU_DATA_HIT),
+    .ST_ACK     (CPU_ST_ACK),
+    .PR_FWD     (CPU_PR_FWD),
+    .BREQ_FALL  (CPU_BREQ_FALL),
+    .MUL_EARLY  (CPU_MUL_EARLY),
+    .GOV        (CPU_GOV)
 ) u_hs3 (
     .i_POR_n (i_POR_n), .i_RST_n (i_RST_n),
     .i_CLK   (i_CLK),   .i_CEN   (i_CEN),
@@ -1439,7 +1471,7 @@ always @(posedge i_CLK) if (i_CEN && (&vs_tmr)) begin
 end
 `endif
 
-CV1k_sdram u_pump (
+CV1k_sdram #(.HOLD_QUIET(HOLD_QUIET)) u_pump (
     .i_CLK        (i_CLK),
     .i_RST_n      (i_EMU_INITRST_n),         // memory subsystem resets on HARD only
     // CPU manual reset flushes queues/FIFOs (consumer rule R10); the
@@ -1622,7 +1654,7 @@ always @(posedge i_CLK or negedge sys_rst_n)
     else            rtc_set_s <= {rtc_set_s[1:0], i_RTC[64]};
 wire rtc_set = rtc_set_s[2] ^ rtc_set_s[1];
 
-CV1k_rtc9701 u_u14_rtc (
+CV1k_rtc9701 #(.BUSY(RTC_BUSY)) u_u14_rtc (
     .i_CLK       (i_CLK),
     .i_RST_n     (sys_rst_n),
     .i_CKIO_PCEN (CKIO_PCEN),
@@ -1687,7 +1719,7 @@ wire [63:0] ndh_data;
 wire        ndh_we, ndh_wack;                   // posted-write face
 wire [63:0] ndh_wdata;
 
-CV1k_nand #(.NAND_BASE_W(DDR3_NAND_BASE_W)) u_u2_nand (
+CV1k_nand #(.NAND_BASE_W(DDR3_NAND_BASE_W), .T_R(NAND_T_R)) u_u2_nand (
     .i_CLK    (i_CLK),                  // c102: same domain as the CPU strobes
     .i_RST_n  (sys_rst_n),
     .i_Dq     (D_O[7:0]),               // SH-3 write-data view (cmd/addr in)
@@ -2058,6 +2090,7 @@ wire _unused_ymz_ss = &{1'b0, ymz_rom_idle, ymz_ss_active, ymz_ss_addr,
                         ymz_ss_level};
 
 CV1k_ymz770c #(
+    .STEP_2MS (SND_STEP_2MS),
     .U23_BASE_W (DDR3_U23_BASE_W),
     .U24_BASE_W (DDR3_U24_BASE_W)
 ) u_ymz770c (

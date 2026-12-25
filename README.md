@@ -1,6 +1,36 @@
 # CV1000 for MiSTer
 Cave CV1000-B compatible core for MiSTer FPGA
 
+**This is a fork** of [ika-musume/ikacore_CV1k](https://github.com/ika-musume/ikacore_CV1k). It supports more CV1000 games, and
+brings the timing closer to a real board and fixes some bugs.
+The timing was adjusted using Buffi's SH3 benchmark tool, observations using various PCB footage available online, and the SH3's 
+reference manuals.
+
+[CHANGES.md](CHANGES.md) lists what changed and what is still off.
+
+DISCLOSURE: The work done on this fork was heavily assisted with AI tools.
+
+The compiled core is `releases/ikacore_CV1k_pope_20261225.rbf`, and the .mra game files in `releases`. 
+Place the > `ikacore_CV1k_pope_20261225.rbf` file in the `/_Arcade/cores/` folder, and the *.mra files in `/_Arcade/`. 
+
+## Sources and thanks
+
+- Raki (ika-musume) for the core and the SH-3.
+- buffi for the [benchmark](https://buffis.com/arcade/benchmarking-cv1000-pcb-vs-mame-and-mister/), run on a real board and on a MiSTer, for the
+  research on [slowdown](https://buffis.com/research/cv1000-cpu-slowdown-investigated/),
+  [timing](https://buffis.com/research/cv1000-video-timings/) and the
+  [blitter](https://cave.buffis.com/docs/CV1000_Blitter_Research_by_buffi.pdf), and for the
+  [sound of a real Futari 1.5 board](https://www.youtube.com/watch?v=2B6s3fFMsv0).
+- The YouTube channel CAVE PCB for its videos of real boards.
+- The MAME developers. MAME served to check pictures, game logic and sound decoding.
+- The manuals of the SH-3, the SH7709S and the RTC-9701JE, and the data sheet of the K9F1G08U0M flash.
+
+
+
+BELLOW IS THE ORIGINAL README.MD
+
+
+
 ## Features
 * SH-3 CPU, blitter and YMZ770C sound all in FPGA
 * blitter state machine is rebuilt from the original FPGA bitstream, so drawing timing is same as real board

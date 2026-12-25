@@ -140,7 +140,11 @@
 // flushes queues and FIFOs; a chip op in flight completes with its data
 // returns discarded.
 //============================================================================
-module CV1k_sdram (
+module CV1k_sdram #(
+    // Clocks the CPU's and the blitter's side must have been quiet before a hold
+    // (below) is raised, while the refresh is less than MH_FAR behind.  0 = at once.
+    parameter [5:0]     HOLD_QUIET = 6'd0
+) (
     input  wire         i_CLK,            // c102 = 2x CKIO
     input  wire         i_RST_n,          // memory-subsystem reset (INITRST)
     input  wire         i_CPU_RST_n,      // CPU manual reset: flush (R10)
@@ -1092,7 +1096,24 @@ reg        hold_q;                    // o_MEM_HOLD / o_HOLD_COOL driver
 reg        hold_rdy;                  // quiet-verified: launches may fire
 reg        hold_drop;                 // release latched: close, then drop
 reg  [3:0] hold_gap;                  // post-release refractory
-wire hold_demand = (mnt_debt >= MH_ARM) || (ref_due >= MH_REF);
+// HOLD_QUIET: a CV1000 refreshes about every 3100 clocks, this walker and the
+// AREFs together four times in 1280.  Taken at once, the holds cost loops that
+// work past the CPU's cache 1-3% of their speed.  So let a small backlog wait
+// for a pause of the CPU, and only push through when far behind: 1024 pairs are
+// 2.6 ms at the default pace, on top of the 20 ms one AREF pass takes (64 ms
+// allowed).  The slower OSD paces have no such reserve and push through early.
+reg  [5:0] quiet_ctr;
+reg        hold_calm, ref_far;
+always @(posedge i_CLK) begin
+    ref_far <= (ref_due >= ((rp_q == 3'd0) ? 13'd1024 : 13'd64));
+    if (!i_RST_n || i_MEM_REQ || i_BF_REQ || i_MEM_PEND || !i_BLIT_BREQ_n) begin
+        quiet_ctr <= 6'd0;
+        hold_calm <= (HOLD_QUIET == 6'd0);
+    end
+    else if (quiet_ctr >= HOLD_QUIET) hold_calm <= 1'b1;
+    else                              quiet_ctr <= quiet_ctr + 6'd1;
+end
+wire hold_demand = ((mnt_debt >= MH_ARM) || (ref_due >= MH_REF)) && (hold_calm || ref_far);
 wire hold_wait   = i_MEM_PEND || !i_BLIT_BREQ_n;
 // release only when the FIRST post-release accept can meet its fixed
 // schedule from a standing start: pair fully closed INCLUDING the PRE's
